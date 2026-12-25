@@ -7249,6 +7249,476 @@ struct DUSOfPadComm : public OpRewritePattern<stablehlo::DynamicUpdateSliceOp> {
   }
 };
 
+struct SliceWindow {
+  Value root;
+  SmallVector<int64_t> starts;
+  SmallVector<int64_t> limits;
+};
+
+static bool isPlainMultiRotateCustomCall(stablehlo::CustomCallOp cc,
+                                         int64_t &dim, int64_t &declL,
+                                         int64_t &declR, int64_t &bufferize) {
+  if (classifySpmdInternalOp(cc) != SpmdInternalOpKind::MultiRotate)
+    return false;
+  if (cc.getHasSideEffect() || cc.getNumOperands() != 1 ||
+      cc.getNumResults() == 0)
+    return false;
+  if (cc.getOperandLayouts() || cc.getResultLayouts() ||
+      cc.getResultTilings() || !cc.getCalledComputations().empty() ||
+      !cc.getOutputOperandAliases().empty())
+    return false;
+  auto ty = dyn_cast<RankedTensorType>(cc.getOperand(0).getType());
+  if (!ty || !ty.hasStaticShape() || ty.getNumElements() == 0)
+    return false;
+  for (Value res : cc.getResults()) {
+    if (res.getType() != ty)
+      return false;
+  }
+  auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
+  if (!cfg)
+    return false;
+  auto parsedDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+  auto parsedL = parseMultiSliceConfigInt(cfg.getValue(), "left_amount");
+  auto parsedR = parseMultiSliceConfigInt(cfg.getValue(), "right_amount");
+  auto parsedBuf = parseMultiSliceConfigInt(cfg.getValue(), "bufferize");
+  if (!parsedDim || !parsedL || !parsedR || !parsedBuf)
+    return false;
+  if (*parsedDim < 0 || *parsedDim >= ty.getRank() || *parsedL < 0 ||
+      *parsedR < 0 ||
+      *parsedL + *parsedR + 1 != static_cast<int64_t>(cc.getNumResults()))
+    return false;
+  dim = *parsedDim;
+  declL = *parsedL;
+  declR = *parsedR;
+  bufferize = *parsedBuf;
+  return true;
+}
+
+static SliceWindow resolveUnitStrideSliceWindow(Value v) {
+  auto ty = cast<RankedTensorType>(v.getType());
+  SliceWindow w;
+  w.root = v;
+  w.starts.assign(ty.getRank(), 0);
+  w.limits.assign(ty.getShape().begin(), ty.getShape().end());
+  while (true) {
+    if (auto slice = w.root.getDefiningOp<stablehlo::SliceOp>()) {
+      auto srcTy = dyn_cast<RankedTensorType>(slice.getOperand().getType());
+      if (!srcTy || !srcTy.hasStaticShape())
+        break;
+      bool unitStride = true;
+      for (int64_t s : slice.getStrides()) {
+        if (s != 1) {
+          unitStride = false;
+          break;
+        }
+      }
+      if (!unitStride)
+        break;
+      ArrayRef<int64_t> st = slice.getStartIndices();
+      for (int64_t d = 0, r = w.starts.size(); d < r; ++d) {
+        w.starts[d] += st[d];
+        w.limits[d] += st[d];
+      }
+      w.root = slice.getOperand();
+      continue;
+    }
+    if (auto opRes = dyn_cast<OpResult>(w.root)) {
+      if (auto cc = dyn_cast<stablehlo::CustomCallOp>(opRes.getOwner())) {
+        int64_t dim = 0, declL = 0, declR = 0, bufferize = 0;
+        if (isPlainMultiRotateCustomCall(cc, dim, declL, declR, bufferize) &&
+            static_cast<int64_t>(opRes.getResultNumber()) == declL) {
+          w.root = cc.getOperand(0);
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return w;
+}
+
+// `operand` is already used by an op in `target->getBlock()`, so by SSA
+// dominance any BlockArgument or op in another block dominates `target`.
+static bool operandDominatesInBlock(Value operand, Operation *target) {
+  Operation *defOp = operand.getDefiningOp();
+  if (!defOp || defOp->getBlock() != target->getBlock())
+    return true;
+  return defOp->isBeforeInBlock(target);
+}
+
+struct MultiRotateCallInfo {
+  stablehlo::CustomCallOp op;
+  RankedTensorType type;
+  sdy::TensorShardingAttr sharding;
+  int64_t dim = -1;
+  int64_t declL = 0;
+  int64_t declR = 0;
+  int64_t bufferize = 0;
+  int64_t usedL = 0;
+  int64_t usedR = 0;
+  bool anyUsed = false;
+  SliceWindow window;
+  int64_t volume = 0;
+  int64_t order = 0;
+  bool erased = false;
+};
+
+static void computeMultiRotateUsedRange(stablehlo::CustomCallOp cc,
+                                        int64_t declL, int64_t &usedL,
+                                        int64_t &usedR, bool &anyUsed) {
+  usedL = 0;
+  usedR = 0;
+  anyUsed = false;
+  for (int64_t i = 0, e = cc.getNumResults(); i < e; ++i) {
+    if (cc.getResult(i).use_empty())
+      continue;
+    anyUsed = true;
+    int64_t shift = declL - i;
+    if (shift > usedL)
+      usedL = shift;
+    if (-shift > usedR)
+      usedR = -shift;
+  }
+}
+
+static bool parseMultiRotateCustomCall(stablehlo::CustomCallOp cc,
+                                       int64_t order,
+                                       MultiRotateCallInfo &info) {
+  int64_t dim = 0, declL = 0, declR = 0, bufferize = 0;
+  if (!isPlainMultiRotateCustomCall(cc, dim, declL, declR, bufferize))
+    return false;
+  Value operand = cc.getOperand(0);
+  auto ty = cast<RankedTensorType>(operand.getType());
+  auto perValSharding = sdy::getShardingPerValue(cc);
+  if (!perValSharding ||
+      perValSharding.getShardings().size() != cc.getNumResults())
+    return false;
+  sdy::TensorShardingAttr sharding = perValSharding.getSharding(0);
+  if (!sharding || getEffectiveSharding(operand) != sharding)
+    return false;
+  for (sdy::TensorShardingAttr s : perValSharding.getShardings()) {
+    if (s != sharding)
+      return false;
+  }
+
+  info.op = cc;
+  info.type = ty;
+  info.sharding = sharding;
+  info.dim = dim;
+  info.declL = declL;
+  info.declR = declR;
+  info.bufferize = bufferize;
+  computeMultiRotateUsedRange(cc, declL, info.usedL, info.usedR, info.anyUsed);
+  info.window = resolveUnitStrideSliceWindow(operand);
+  info.volume = ty.getNumElements();
+  info.order = order;
+  info.erased = false;
+  return true;
+}
+
+static stablehlo::CustomCallOp createMultiRotateCustomCall(
+    OpBuilder &builder, Location loc, Value operand, int64_t dim, int64_t left,
+    int64_t right, int64_t bufferize, sdy::TensorShardingAttr sharding) {
+  std::string opaque = "dimension=" + std::to_string(dim) +
+                       ",left_amount=" + std::to_string(left) +
+                       ",right_amount=" + std::to_string(right) +
+                       ",bufferize=" + std::to_string(bufferize);
+  int64_t numResults = left + right + 1;
+  SmallVector<Type> resTypes(numResults, operand.getType());
+  auto ccall = stablehlo::CustomCallOp::create(
+      builder, loc, resTypes, ValueRange{operand},
+      builder.getStringAttr(kSpmdInternalOpMultiRotate),
+      /*has_side_effect=*/builder.getBoolAttr(false),
+      /*backend_config=*/builder.getStringAttr(opaque),
+      /*api_version=*/nullptr,
+      /*called_computations=*/nullptr,
+      /*operand_layouts=*/nullptr,
+      /*result_layouts=*/nullptr,
+      /*output_operand_aliases=*/nullptr,
+      /*result_tilings=*/nullptr);
+  SmallVector<sdy::TensorShardingAttr> shardings(numResults, sharding);
+  sdy::setShardings(ccall, sdy::TensorShardingPerValueAttr::get(
+                               builder.getContext(), shardings));
+  return ccall;
+}
+
+static int64_t multiRotateShardPlaneElements(RankedTensorType ty,
+                                             sdy::TensorShardingAttr sharding,
+                                             int64_t rotDim, Operation *op) {
+  int64_t elems = 1;
+  for (int64_t d = 0, r = ty.getRank(); d < r; ++d) {
+    if (d == rotDim)
+      continue;
+    int64_t devices = getNumDevicesAlongDimension(sharding, d, op);
+    elems *= (ty.getDimSize(d) + devices - 1) / devices;
+  }
+  return elems;
+}
+
+// Returns true if `v` directly feeds an op that may trigger cross-shard halo
+// communication along a sharded dimension in XLA's SPMD partitioner.
+static bool hasCrossShardUser(Value v, sdy::TensorShardingAttr sharding,
+                              Operation *anchor) {
+  auto ty = dyn_cast<RankedTensorType>(v.getType());
+  if (!ty || !ty.hasStaticShape())
+    return false;
+  int64_t rank = ty.getRank();
+  for (Operation *user : v.getUsers()) {
+    if (auto pad = dyn_cast<stablehlo::PadOp>(user)) {
+      if (pad.getOperand() != v)
+        continue;
+      auto lows = pad.getEdgePaddingLow();
+      auto highs = pad.getEdgePaddingHigh();
+      auto interiors = pad.getInteriorPadding();
+      for (int64_t d = 0; d < rank; ++d) {
+        if ((lows[d] != 0 || highs[d] != 0 || interiors[d] != 0) &&
+            getNumDevicesAlongDimension(sharding, d, anchor) > 1)
+          return true;
+      }
+    } else if (auto slice = dyn_cast<stablehlo::SliceOp>(user)) {
+      auto starts = slice.getStartIndices();
+      auto limits = slice.getLimitIndices();
+      auto strides = slice.getStrides();
+      for (int64_t d = 0; d < rank; ++d) {
+        if ((starts[d] != 0 || limits[d] != ty.getDimSize(d) ||
+             strides[d] != 1) &&
+            getNumDevicesAlongDimension(sharding, d, anchor) > 1)
+          return true;
+      }
+    } else if (isa<stablehlo::ConcatenateOp, stablehlo::DynamicUpdateSliceOp,
+                   stablehlo::CustomCallOp>(user)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool canFoldMultiRotateInto(const MultiRotateCallInfo &small,
+                                   const MultiRotateCallInfo &large,
+                                   SmallVectorImpl<int64_t> &relStarts,
+                                   SmallVectorImpl<int64_t> &relLimits,
+                                   bool &sameWindow) {
+  if (small.dim != large.dim || small.bufferize != large.bufferize ||
+      small.sharding != large.sharding ||
+      small.window.root != large.window.root)
+    return false;
+  int64_t rank = large.type.getRank();
+  if (small.type.getRank() != rank)
+    return false;
+  if (small.window.starts[small.dim] != large.window.starts[large.dim] ||
+      small.window.limits[small.dim] != large.window.limits[large.dim])
+    return false;
+
+  relStarts.assign(rank, 0);
+  relLimits.assign(large.type.getShape().begin(), large.type.getShape().end());
+  sameWindow = true;
+  bool slicesShardedDim = false;
+
+  for (int64_t d = 0; d < rank; ++d) {
+    if (d == small.dim)
+      continue;
+    if (small.window.starts[d] < large.window.starts[d] ||
+        small.window.limits[d] > large.window.limits[d])
+      return false;
+    int64_t relStart = small.window.starts[d] - large.window.starts[d];
+    int64_t smallExtent = small.type.getDimSize(d);
+    int64_t largeExtent = large.type.getDimSize(d);
+    relStarts[d] = relStart;
+    relLimits[d] = relStart + smallExtent;
+    if (relStart != 0 || smallExtent != largeExtent) {
+      sameWindow = false;
+      int64_t devices =
+          getNumDevicesAlongDimension(large.sharding, d, small.op);
+      if (rowsMovedByRead(largeExtent, smallExtent, relStart, devices) != 0)
+        return false;
+      if (devices > 1)
+        slicesShardedDim = true;
+    }
+  }
+
+  // A slice along a sharded orthogonal dimension lowers in XLA SPMD to a
+  // kCopy (when local shard shape is unchanged) or kDynamicSlice (when shard
+  // offsets differ). Neither is traversed by XLA's CollectivePermuteCSE
+  // window unioning, so inserting one per result when >= 2 results of `small`
+  // feed cross-shard ops can split one merged downstream collective-permute
+  // into N separate ones.
+  if (slicesShardedDim) {
+    int64_t crossShardResults = 0;
+    for (Value res : small.op->getResults()) {
+      if (res.use_empty())
+        continue;
+      if (hasCrossShardUser(res, small.sharding, small.op)) {
+        if (++crossShardResults >= 2)
+          return false;
+      }
+    }
+  }
+
+  int64_t mergedL = std::max(large.declL, small.usedL);
+  int64_t mergedR = std::max(large.declR, small.usedR);
+  int64_t planeLarge = multiRotateShardPlaneElements(large.type, large.sharding,
+                                                     large.dim, large.op);
+  int64_t planeSmall = multiRotateShardPlaneElements(small.type, small.sharding,
+                                                     small.dim, small.op);
+  int64_t sepElems = (large.declL + large.declR) * planeLarge +
+                     (small.declL + small.declR) * planeSmall;
+  int64_t mergedElems = (mergedL + mergedR) * planeLarge;
+  return mergedElems <= sepElems;
+}
+
+static bool compareMultiRotateOrder(const MultiRotateCallInfo *a,
+                                    const MultiRotateCallInfo *b) {
+  if (a->volume != b->volume)
+    return a->volume > b->volume;
+  return a->order < b->order;
+}
+
+// Reuses `_SPMDInternalOp_MultiRotate` custom calls in each block:
+// - Eliminates dead and neutral-only MultiRotates.
+// - Folds a MultiRotate on a window contained in another MultiRotate's window
+//   along dimensions orthogonal to the rotation axis whenever the sub-slice
+//   moves zero data across shards and merging does not increase collectives or
+//   communicated elements (also merging same-window MultiRotates).
+// Outer halo widths on live MultiRotates are intentionally preserved so XLA's
+// CollectivePermuteCSE can continue unioning sibling halos of matching width.
+static void optimizeMultiRotateCustomCallsInBlock(Block *block) {
+  if (block->getParentOp() &&
+      block->getParentOp()->getParentOfType<sdy::ManualComputationOp>())
+    return;
+  if (isa_and_nonnull<sdy::ManualComputationOp>(block->getParentOp()))
+    return;
+
+  // Each rewrite strictly decreases the number of MultiRotate ops in `block`,
+  // so re-collecting after a group changes guarantees termination without
+  // holding stale SSA values across dependent MultiRotate chains.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    SmallVector<MultiRotateCallInfo> infos;
+    int64_t order = 0;
+    for (Operation &op : llvm::make_early_inc_range(*block)) {
+      auto cc = dyn_cast<stablehlo::CustomCallOp>(&op);
+      if (!cc)
+        continue;
+      MultiRotateCallInfo info;
+      if (!parseMultiRotateCustomCall(cc, order++, info))
+        continue;
+      if (!info.anyUsed) {
+        cc->erase();
+        changed = true;
+        continue;
+      }
+      if (info.usedL == 0 && info.usedR == 0) {
+        cc.getResult(info.declL).replaceAllUsesWith(cc.getOperand(0));
+        cc->erase();
+        changed = true;
+        continue;
+      }
+      infos.push_back(std::move(info));
+    }
+
+    if (infos.size() < 2)
+      return;
+
+    // Group by slice root value so only potentially overlapping windows are
+    // compared. `MapVector` keeps group iteration deterministic.
+    llvm::MapVector<Value, SmallVector<MultiRotateCallInfo *>> groups;
+    for (MultiRotateCallInfo &info : infos)
+      groups[info.window.root].push_back(&info);
+
+    for (auto &entry : groups) {
+      SmallVector<MultiRotateCallInfo *> &group = entry.second;
+      if (group.size() < 2)
+        continue;
+      std::sort(group.begin(), group.end(), compareMultiRotateOrder);
+
+      bool groupChanged = false;
+      for (size_t i = 0; i < group.size(); ++i) {
+        MultiRotateCallInfo &small = *group[i];
+        if (small.erased)
+          continue;
+        for (size_t j = 0; j < i; ++j) {
+          MultiRotateCallInfo &large = *group[j];
+          if (large.erased)
+            continue;
+          SmallVector<int64_t> relStarts, relLimits;
+          bool sameWindow = false;
+          if (!canFoldMultiRotateInto(small, large, relStarts, relLimits,
+                                      sameWindow))
+            continue;
+
+          Value largeOperand = large.op.getOperand(0);
+          bool largeBeforeSmall = large.op->isBeforeInBlock(small.op);
+          if (!largeBeforeSmall &&
+              !operandDominatesInBlock(largeOperand, small.op))
+            continue;
+
+          int64_t mergedL = std::max(large.declL, small.usedL);
+          int64_t mergedR = std::max(large.declR, small.usedR);
+
+          if (!largeBeforeSmall)
+            large.op->moveBefore(small.op);
+
+          if (mergedL > large.declL || mergedR > large.declR) {
+            OpBuilder builder(large.op);
+            auto newCC = createMultiRotateCustomCall(
+                builder, large.op.getLoc(), largeOperand, large.dim, mergedL,
+                mergedR, large.bufferize, large.sharding);
+            for (int64_t k = 0, e = large.op.getNumResults(); k < e; ++k) {
+              Value oldRes = large.op.getResult(k);
+              if (oldRes.use_empty())
+                continue;
+              int64_t shift = large.declL - k;
+              oldRes.replaceAllUsesWith(newCC.getResult(mergedL - shift));
+            }
+            large.op->erase();
+            large.op = newCC;
+            large.declL = mergedL;
+            large.declR = mergedR;
+          }
+
+          Value smallOperand = small.op.getOperand(0);
+          OpBuilder sliceBuilder(small.op);
+          SmallVector<int64_t> strides(small.type.getRank(), 1);
+          for (int64_t k = 0, e = small.op.getNumResults(); k < e; ++k) {
+            Value oldRes = small.op.getResult(k);
+            if (oldRes.use_empty())
+              continue;
+            int64_t shift = small.declL - k;
+            if (!sameWindow && shift == 0 &&
+                !hasCrossShardUser(oldRes, small.sharding, small.op)) {
+              oldRes.replaceAllUsesWith(smallOperand);
+              continue;
+            }
+            Value target = large.op.getResult(large.declL - shift);
+            if (sameWindow) {
+              oldRes.replaceAllUsesWith(target);
+            } else {
+              auto sliced = stablehlo::SliceOp::create(
+                  sliceBuilder, small.op.getLoc(), target, relStarts, relLimits,
+                  strides);
+              sdy::setSharding(sliced, small.sharding);
+              oldRes.replaceAllUsesWith(sliced.getResult());
+            }
+          }
+          small.op->erase();
+          small.erased = true;
+          groupChanged = true;
+          break;
+        }
+      }
+      if (groupChanged) {
+        changed = true;
+        break;
+      }
+    }
+  }
+}
+
+static void optimizeMultiRotateCustomCalls(Operation *root) {
+  root->walk(optimizeMultiRotateCustomCallsInBlock);
+}
+
 struct OptimizeCommunicationPass
     : public enzyme::impl::OptimizeCommunicationBase<
           OptimizeCommunicationPass> {
@@ -7401,6 +7871,9 @@ struct OptimizeCommunicationPass
                                      config))) {
       signalPassFailure();
     }
+
+    if (multirotate_custom_call > 0 || rotate_spmd > 0)
+      optimizeMultiRotateCustomCalls(getOperation());
 
     SmallVector<stablehlo::SliceOp> slices;
     getOperation()->walk([&](stablehlo::SliceOp slice) {

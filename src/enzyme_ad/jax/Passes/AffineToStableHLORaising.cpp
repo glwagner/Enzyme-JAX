@@ -2179,39 +2179,288 @@ tryEmitClampedAffineLoad(Location loc, Value mappedMemref,
   return result;
 }
 
+static bool isSplatIntConstant(Value v, int64_t target) {
+  DenseIntElementsAttr attr;
+  if (!matchPattern(v, m_Constant(&attr)) || !attr.isSplat())
+    return false;
+  APInt val = attr.getSplatValue<APInt>();
+  return val.isSignedIntN(64) && val.getSExtValue() == target;
+}
+
+// Returns true if `v` evaluates to `[0, 1, ..., dimSize - 1]` along its sole
+// axis, peeling trivial `+ 0` and `* 1` ops created by `emitIVToStableHLO`
+// before canonicalization runs.
+static bool isIdentityIota1D(Value v, int64_t dimSize) {
+  if (dimSize <= 0)
+    return false;
+  auto ty = dyn_cast<RankedTensorType>(v.getType());
+  if (!ty || ty.getRank() != 1 || ty.getDimSize(0) != dimSize)
+    return false;
+  auto elemIntTy = dyn_cast<IntegerType>(ty.getElementType());
+  if (!elemIntTy)
+    return false;
+  if (elemIntTy.getWidth() < 64 &&
+      (elemIntTy.getWidth() < 2 ||
+       static_cast<uint64_t>(dimSize - 1) >
+           APInt::getSignedMaxValue(elemIntTy.getWidth()).getZExtValue()))
+    return false;
+
+  for (unsigned depth = 0; depth < 8; ++depth) {
+    if (auto iota = v.getDefiningOp<stablehlo::IotaOp>())
+      return iota.getIotaDimension() == 0;
+    if (auto add = v.getDefiningOp<stablehlo::AddOp>()) {
+      if (isSplatIntConstant(add.getRhs(), 0)) {
+        v = add.getLhs();
+        continue;
+      }
+      if (isSplatIntConstant(add.getLhs(), 0)) {
+        v = add.getRhs();
+        continue;
+      }
+    }
+    if (auto mul = v.getDefiningOp<stablehlo::MulOp>()) {
+      if (isSplatIntConstant(mul.getRhs(), 1)) {
+        v = mul.getLhs();
+        continue;
+      }
+      if (isSplatIntConstant(mul.getLhs(), 1)) {
+        v = mul.getRhs();
+        continue;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+static void fillFallbackIndexedDims(ValueRange indexCols,
+                                    SmallVectorImpl<int64_t> &fullSliceDims,
+                                    SmallVectorImpl<Value> &fullSliceIVs,
+                                    SmallVectorImpl<int64_t> &fullSliceShape,
+                                    SmallVectorImpl<int64_t> &indexedDims,
+                                    SmallVectorImpl<Value> &indexedCols) {
+  fullSliceDims.clear();
+  fullSliceIVs.clear();
+  fullSliceShape.clear();
+  indexedDims.clear();
+  indexedCols.clear();
+  for (int64_t i = 0, e = (int64_t)indexCols.size(); i < e; ++i) {
+    indexedDims.push_back(i);
+    indexedCols.push_back(indexCols[i]);
+  }
+}
+
+// Partitions operand dimensions into full-slice window/offset dims (indexed by
+// a standalone 0..D_d identity IV iota not used by any other index or, for
+// stores, by `mask`) and remaining indexed dims. Leaves at least one indexed
+// dim so `buildGatherScatterIndices` always has a non-empty coordinate vector.
+static void partitionFullSliceGatherScatterDims(
+    RankedTensorType memTy, ValueRange indexCols,
+    const llvm::DenseMap<Value, affine::AffineValueMap> &maps, Value mask,
+    SmallVectorImpl<int64_t> &fullSliceDims,
+    SmallVectorImpl<Value> &fullSliceIVs,
+    SmallVectorImpl<int64_t> &fullSliceShape,
+    SmallVectorImpl<int64_t> &indexedDims,
+    SmallVectorImpl<Value> &indexedCols) {
+  fullSliceDims.clear();
+  fullSliceIVs.clear();
+  fullSliceShape.clear();
+  indexedDims.clear();
+  indexedCols.clear();
+  int64_t rank = memTy.getRank();
+  if ((int64_t)indexCols.size() != rank || rank <= 1) {
+    fillFallbackIndexedDims(indexCols, fullSliceDims, fullSliceIVs,
+                            fullSliceShape, indexedDims, indexedCols);
+    return;
+  }
+
+  const affine::AffineValueMap *maskMap = nullptr;
+  if (mask) {
+    auto it = maps.find(mask);
+    if (it == maps.end()) {
+      fillFallbackIndexedDims(indexCols, fullSliceDims, fullSliceIVs,
+                              fullSliceShape, indexedDims, indexedCols);
+      return;
+    }
+    maskMap = &it->second;
+  }
+
+  for (int64_t d = 0; d < rank; ++d) {
+    Value idx = indexCols[d];
+    bool isFullSlice = false;
+    Value candidateIV = nullptr;
+    int64_t dimSize = memTy.getDimSize(d);
+
+    if (!ShapedType::isDynamic(dimSize) && dimSize > 0 &&
+        isIdentityIota1D(idx, dimSize)) {
+      auto mapIt = maps.find(idx);
+      if (mapIt != maps.end()) {
+        const affine::AffineValueMap &m = mapIt->second;
+        if (m.getNumResults() == 1 && m.getNumDims() == 1 &&
+            m.getNumSymbols() == 0 &&
+            isa<AffineDimExpr>(m.getAffineMap().getResult(0))) {
+          Value iv = getIVForExpr(m, m.getAffineMap().getResult(0));
+          if (iv) {
+            bool usedElsewhere = false;
+            for (int64_t other = 0; other < rank; ++other) {
+              if (other == d)
+                continue;
+              auto otherIt = maps.find(indexCols[other]);
+              if (otherIt == maps.end()) {
+                usedElsewhere = true;
+                break;
+              }
+              for (Value opnd : otherIt->second.getOperands()) {
+                if (opnd == iv) {
+                  usedElsewhere = true;
+                  break;
+                }
+              }
+              if (usedElsewhere)
+                break;
+            }
+            if (!usedElsewhere && maskMap) {
+              for (Value opnd : maskMap->getOperands()) {
+                if (opnd == iv) {
+                  usedElsewhere = true;
+                  break;
+                }
+              }
+            }
+            if (!usedElsewhere) {
+              isFullSlice = true;
+              candidateIV = iv;
+            }
+          }
+        }
+      }
+    }
+
+    if (isFullSlice) {
+      fullSliceDims.push_back(d);
+      fullSliceIVs.push_back(candidateIV);
+      fullSliceShape.push_back(dimSize);
+    } else {
+      indexedDims.push_back(d);
+      indexedCols.push_back(idx);
+    }
+  }
+
+  if (indexedCols.empty()) {
+    fillFallbackIndexedDims(indexCols, fullSliceDims, fullSliceIVs,
+                            fullSliceShape, indexedDims, indexedCols);
+  }
+}
+
+static bool areScalarI64Indices(RankedTensorType memTy,
+                                ArrayRef<int64_t> indexedDims,
+                                ValueRange indexedCols) {
+  for (size_t i = 0; i < indexedDims.size(); ++i) {
+    int64_t d = indexedDims[i];
+    if (!memTy.isDynamicDim(d) && memTy.getDimSize(d) == 0)
+      return false;
+    auto idxTy = dyn_cast<RankedTensorType>(indexedCols[i].getType());
+    if (!idxTy || idxTy.getRank() != 0 ||
+        !idxTy.getElementType().isSignlessInteger(64))
+      return false;
+  }
+  return true;
+}
+
+static SmallVector<Value>
+materializeScalarStartIndices(Location loc, int64_t rank,
+                              ArrayRef<int64_t> indexedDims,
+                              ValueRange indexedCols, OpBuilder &builder) {
+  auto i64ScalarTy = RankedTensorType::get({}, builder.getI64Type());
+  SmallVector<Value> startIndices(rank, Value());
+  for (size_t i = 0; i < indexedDims.size(); ++i)
+    startIndices[indexedDims[i]] = indexedCols[i];
+  Value zero = nullptr;
+  for (int64_t d = 0; d < rank; ++d) {
+    if (startIndices[d])
+      continue;
+    if (!zero) {
+      zero = stablehlo::ConstantOp::create(
+          builder, loc, i64ScalarTy,
+          SplatElementsAttr::get(i64ScalarTy, builder.getI64IntegerAttr(0)));
+    }
+    startIndices[d] = zero;
+  }
+  return startIndices;
+}
+
 static Value emitLoadAsGather(
     Location loc, Value mappedMemref, ValueRange lIndices, OpBuilder &builder,
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
-  SmallVector<int64_t> sliceSizes(lIndices.size(), 1);
+  auto memTy = cast<RankedTensorType>(mappedMemref.getType());
+  SmallVector<int64_t> fullSliceDims;
+  SmallVector<Value> fullSliceIVs;
+  SmallVector<int64_t> fullSliceShape;
   SmallVector<int64_t> startIndexMap;
-  for (int64_t i = 0, e = lIndices.size(); i < e; ++i)
-    startIndexMap.push_back(i);
+  SmallVector<Value> indexedCols;
+  partitionFullSliceGatherScatterDims(
+      memTy, lIndices, maps, /*mask=*/nullptr, fullSliceDims, fullSliceIVs,
+      fullSliceShape, startIndexMap, indexedCols);
 
-  SmallVector<int64_t> outputShape;
+  SmallVector<int64_t> sliceSizes(lIndices.size(), 1);
+  for (size_t i = 0; i < fullSliceDims.size(); ++i)
+    sliceSizes[fullSliceDims[i]] = fullSliceShape[i];
+
+  // When every remaining indexed dimension is a rank-0 scalar (all parallel
+  // axes are full-slice window dims), a dynamic_slice has identical clamping
+  // semantics to gather and avoids introducing a gather op altogether.
+  if (!fullSliceDims.empty() &&
+      areScalarI64Indices(memTy, startIndexMap, indexedCols)) {
+    SmallVector<Value> startIndices = materializeScalarStartIndices(
+        loc, memTy.getRank(), startIndexMap, indexedCols, builder);
+    Value ds = stablehlo::DynamicSliceOp::create(builder, loc, mappedMemref,
+                                                 startIndices, sliceSizes);
+    Value res = stablehlo::ReshapeOpCreate(builder, loc, ds, fullSliceShape);
+    affine::AffineValueMap outputMap(AffineMap::getMultiDimIdentityMap(
+                                         fullSliceIVs.size(), loc.getContext()),
+                                     fullSliceIVs);
+    auto recorded = maps.find(res);
+    if (recorded != maps.end() &&
+        (recorded->second.getAffineMap() != outputMap.getAffineMap() ||
+         recorded->second.getOperands() != outputMap.getOperands())) {
+      res = stablehlo::ReshapeOp::create(builder, loc, res.getType(), res);
+    }
+    maps[res] = outputMap;
+    return res;
+  }
+
+  SmallVector<int64_t> gridShape;
   SmallVector<Value> ivs;
 
-  Value indices = buildGatherScatterIndices(loc, lIndices, builder, maps, ivs,
-                                            outputShape, pc);
+  Value indices = buildGatherScatterIndices(loc, indexedCols, builder, maps,
+                                            ivs, gridShape, pc);
   if (!indices)
     return nullptr;
 
-  // The grid axes of `indices` act as implicit batch dimensions, so the
-  // gather result directly has shape `outputShape`.
+  SmallVector<int64_t> offsetDims;
+  int64_t batchRank = (int64_t)gridShape.size();
+  for (size_t i = 0; i < fullSliceDims.size(); ++i)
+    offsetDims.push_back(batchRank + (int64_t)i);
+
+  // Grid axes of `indices` come first, followed by uncollapsed full-slice
+  // offset dimensions in ascending operand-dimension order.
   Value res =
       stablehlo::GatherOp::create(builder, loc, mappedMemref, indices,
                                   stablehlo::GatherDimensionNumbersAttr::get(
                                       loc.getContext(),
-                                      /*offsetDims*/ {},
+                                      /*offsetDims*/ offsetDims,
                                       /*collapsedSliceDims*/ startIndexMap,
                                       /*operandBatchingDims*/ {},
                                       /*startIndicesBatchingDims*/ {},
                                       /*startIndexMap*/ startIndexMap,
-                                      /*indexVectorDim*/
-                                      (int64_t)outputShape.size()),
+                                      /*indexVectorDim*/ batchRank),
                                   sliceSizes);
 
+  SmallVector<Value> resIVs(ivs.begin(), ivs.end());
+  resIVs.append(fullSliceIVs.begin(), fullSliceIVs.end());
   affine::AffineValueMap outputMap(
-      AffineMap::getMultiDimIdentityMap(ivs.size(), loc.getContext()), ivs);
+      AffineMap::getMultiDimIdentityMap(resIVs.size(), loc.getContext()),
+      resIVs);
 
   maps[res] = outputMap;
 
@@ -2235,29 +2484,49 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
   maps[update] = updateValueMap;
 
   auto UTy = cast<RankedTensorType>(update.getType());
+  auto inputTy = cast<RankedTensorType>(input.getType());
 
-  // Build the scatter indices the same way the gather path does: one grid axis
-  // per distinct induction variable, so an IV that indexes several memref
-  // dimensions reuses a single axis instead of forming a cartesian product.
+  SmallVector<int64_t> fullSliceDims;
+  SmallVector<Value> fullSliceIVs;
+  SmallVector<int64_t> fullSliceShape;
+  SmallVector<int64_t> scatterDimsToOperandDims;
+  SmallVector<Value> indexedCols;
+  partitionFullSliceGatherScatterDims(
+      inputTy, sIndices, maps, pc.mask, fullSliceDims, fullSliceIVs,
+      fullSliceShape, scatterDimsToOperandDims, indexedCols);
+
+  // When unmasked, non-accumulating, and every indexed dimension is a rank-0
+  // scalar (all parallel axes are full-slice window dims), emit a
+  // dynamic_update_slice directly without materializing scatter indices.
   SmallVector<Value> ivs;
   SmallVector<int64_t> gridShape;
-  Value indices = buildGatherScatterIndices(loc, sIndices, builder, maps, ivs,
-                                            gridShape, pc);
-  if (!indices)
-    return nullptr;
+  bool useScalarDynamicUpdateSlice =
+      !pc.mask && !accumulate && !fullSliceDims.empty() &&
+      areScalarI64Indices(inputTy, scatterDimsToOperandDims, indexedCols);
+  Value indices = nullptr;
+  if (!useScalarDynamicUpdateSlice) {
+    // Build the scatter indices the same way the gather path does: one grid
+    // axis per distinct induction variable, so an IV that indexes several
+    // memref dimensions reuses a single axis instead of forming a cartesian
+    // product.
+    indices = buildGatherScatterIndices(loc, indexedCols, builder, maps, ivs,
+                                        gridShape, pc);
+    if (!indices)
+      return nullptr;
+  }
 
-  SmallVector<int64_t> scatterDimsToOperandDims;
-  for (int64_t i = 0, e = sIndices.size(); i < e; ++i)
-    scatterDimsToOperandDims.push_back(i);
+  SmallVector<Value> totalIVs(ivs.begin(), ivs.end());
+  totalIVs.append(fullSliceIVs.begin(), fullSliceIVs.end());
+  SmallVector<int64_t> totalShape(gridShape.begin(), gridShape.end());
+  totalShape.append(fullSliceShape.begin(), fullSliceShape.end());
 
-  // Map each dimension of the stored value to the grid axis of the induction
-  // variable that indexes it. Grid axes not targeted by any update dimension
-  // are broadcast across (the stored value is constant along them).
+  // Map each dimension of the stored value to its axis in `(grid, window)`.
+  // Axes not targeted by any update dimension are broadcast across.
   SmallVector<int64_t> broadcastDims(UTy.getShape().size(), -1);
   for (auto [updateIdx, E] :
        llvm::enumerate(updateValueMap.getAffineMap().getResults())) {
     Value updateIV = getIVForExpr(updateValueMap, E);
-    for (auto [k, iv] : llvm::enumerate(ivs)) {
+    for (auto [k, iv] : llvm::enumerate(totalIVs)) {
       if (iv == updateIV) {
         broadcastDims[updateIdx] = (int64_t)k;
         break;
@@ -2341,14 +2610,14 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
         for (auto [i, E] :
              llvm::enumerate(unionMap.getAffineMap().getResults())) {
           Value uiv = getIVForExpr(unionMap, E);
-          int64_t gridAxis = -1;
-          for (auto [k, giv] : llvm::enumerate(ivs))
+          int64_t targetAxis = -1;
+          for (auto [k, giv] : llvm::enumerate(totalIVs))
             if (giv == uiv)
-              gridAxis = (int64_t)k;
-          if (uiv && gridAxis != -1) {
+              targetAxis = (int64_t)k;
+          if (uiv && targetAxis != -1) {
             keptShape.push_back(AT.getShape()[i]);
             keptExprs.push_back(E);
-            keptBroadcastDims.push_back(gridAxis);
+            keptBroadcastDims.push_back(targetAxis);
           } else {
             unionRace.push_back((int64_t)i);
           }
@@ -2394,14 +2663,28 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
       UTy = cast<RankedTensorType>(update.getType());
     }
   }
-  if (llvm::any_of(broadcastDims, [](int64_t dim) { return dim == -1; })) {
-    return nullptr;
+  for (int64_t dim : broadcastDims) {
+    if (dim == -1)
+      return nullptr;
   }
 
-  // Align update to the store indices grid; the grid axes act as implicit
-  // batch dimensions of the scatter.
-  update = stablehlo::BroadcastInDimOpCreate(builder, loc, update, gridShape,
+  // Align update to `(grid, window)`: grid axes act as implicit batch
+  // dimensions and trailing axes are the full-slice update window dimensions.
+  update = stablehlo::BroadcastInDimOpCreate(builder, loc, update, totalShape,
                                              broadcastDims);
+
+  if (useScalarDynamicUpdateSlice) {
+    SmallVector<Value> scalarStartIndices = materializeScalarStartIndices(
+        loc, inputTy.getRank(), scatterDimsToOperandDims, indexedCols, builder);
+    SmallVector<int64_t> sliceSizes(inputTy.getRank(), 1);
+    for (size_t i = 0; i < fullSliceDims.size(); ++i)
+      sliceSizes[fullSliceDims[i]] = fullSliceShape[i];
+    Value reshapedUpdate =
+        stablehlo::ReshapeOpCreate(builder, loc, update, sliceSizes);
+    return stablehlo::DynamicUpdateSliceOp::create(
+               builder, loc, inputTy, input, reshapedUpdate, scalarStartIndices)
+        .getResult();
+  }
 
   if (pc.mask) {
     // Broadcast the mask from its IV-space to the update's grid shape. A
@@ -2446,11 +2729,8 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
       }
       mask = reduce.getResult(0);
     }
-    auto gridTy = cast<RankedTensorType>(update.getType());
-    auto maskGridTy =
-        RankedTensorType::get(gridTy.getShape(), builder.getI1Type());
     Value broadcastedMask = stablehlo::BroadcastInDimOpCreate(
-        builder, loc, mask, maskGridTy.getShape(), maskBroadcastDims);
+        builder, loc, mask, gridShape, maskBroadcastDims);
 
     // A masked-out lane must not write at all: its index expression is
     // unconstrained and can collide with a live lane's slot, and scatter
@@ -2472,18 +2752,22 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
         stablehlo::SelectOp::create(builder, loc, idxMask, indices, minusOne);
   }
 
-  auto Ty = cast<RankedTensorType>(input.getType());
+  SmallVector<int64_t> updateWindowDims;
+  int64_t batchRank = (int64_t)gridShape.size();
+  for (size_t i = 0; i < fullSliceDims.size(); ++i)
+    updateWindowDims.push_back(batchRank + (int64_t)i);
+
   stablehlo::ScatterOp scatter = stablehlo::ScatterOp::create(
-      builder, loc, llvm::ArrayRef<Type>{Ty}, ValueRange{input}, indices,
+      builder, loc, llvm::ArrayRef<Type>{inputTy}, ValueRange{input}, indices,
       ValueRange{update},
       stablehlo::ScatterDimensionNumbersAttr::get(
           loc.getContext(),
-          /*updateWindowDims*/ {},
+          /*updateWindowDims*/ updateWindowDims,
           /*insertedWindowDims*/ scatterDimsToOperandDims,
           /*inputBatchingDims*/ {},
           /*scatterIndicesBatchingDims*/ {},
           /*scatterDimsToOperandDims*/ scatterDimsToOperandDims,
-          /*indexVectorDim*/ (int64_t)gridShape.size()),
+          /*indexVectorDim*/ batchRank),
       /*indicesAreSorted*/ false,
       // With a mask, masked-out positions scatter orig back at potentially
       // repeated indices — uniqueness can only be claimed without a mask; an

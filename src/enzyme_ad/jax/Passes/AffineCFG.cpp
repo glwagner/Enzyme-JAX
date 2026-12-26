@@ -4296,7 +4296,7 @@ struct PrepMergeNestedAffineParallelLoops
         innerOp = innerOp2;
         continue;
       }
-      if (isMemoryEffectFree(&op)) {
+      if (isMemoryEffectFree(&op) || isa<LLVM::AssumeOp>(&op)) {
         if (!isa<affine::AffineYieldOp>(&op))
           toMove.push_back(&op);
         continue;
@@ -4864,6 +4864,1297 @@ static bool lhsLessThanDivisor(Value lhs, Value rhs,
   return valueCmp(Cmp::LT, lhs, rhs) && valueCmp(Cmp::GE, lhs, 0);
 }
 
+struct SignedIntRange {
+  __int128 lo;
+  __int128 hi;
+};
+
+static std::optional<SignedIntRange> getSafeSignedRange(Type ty) {
+  if (ty.isIndex()) {
+    return SignedIntRange{
+        static_cast<__int128>(std::numeric_limits<int32_t>::min()),
+        static_cast<__int128>(std::numeric_limits<int32_t>::max())};
+  }
+  auto intTy = dyn_cast<IntegerType>(ty);
+  if (!intTy || intTy.getWidth() < 2 || intTy.getWidth() > 64)
+    return std::nullopt;
+  unsigned w = intTy.getWidth();
+  __int128 half = static_cast<__int128>(1) << (w - 1);
+  return SignedIntRange{-half, half - 1};
+}
+
+static bool checkedAdd128(__int128 a, __int128 b, __int128 &out) {
+  return !__builtin_add_overflow(a, b, &out);
+}
+
+static bool checkedSub128(__int128 a, __int128 b, __int128 &out) {
+  return !__builtin_sub_overflow(a, b, &out);
+}
+
+static bool checkedMul128(__int128 a, __int128 b, __int128 &out) {
+  return !__builtin_mul_overflow(a, b, &out);
+}
+
+static bool rangeContainedIn(SignedIntRange inner, SignedIntRange outer) {
+  return inner.lo <= inner.hi && inner.lo >= outer.lo && inner.hi <= outer.hi;
+}
+
+static void intersectRange(DenseMap<Value, SignedIntRange> &bounds,
+                           llvm::SmallSetVector<Value, 8> &recordedKeys,
+                           Value v, SignedIntRange r) {
+  if (r.lo > r.hi)
+    return;
+  auto it = bounds.find(v);
+  if (it == bounds.end()) {
+    bounds.try_emplace(v, r);
+    recordedKeys.insert(v);
+    return;
+  }
+  it->second.lo = std::max(it->second.lo, r.lo);
+  it->second.hi = std::min(it->second.hi, r.hi);
+  recordedKeys.insert(v);
+}
+
+static arith::CmpIPredicate swapCmpPredicate(arith::CmpIPredicate pred) {
+  switch (pred) {
+  case arith::CmpIPredicate::eq:
+    return arith::CmpIPredicate::eq;
+  case arith::CmpIPredicate::ne:
+    return arith::CmpIPredicate::ne;
+  case arith::CmpIPredicate::slt:
+    return arith::CmpIPredicate::sgt;
+  case arith::CmpIPredicate::sle:
+    return arith::CmpIPredicate::sge;
+  case arith::CmpIPredicate::sgt:
+    return arith::CmpIPredicate::slt;
+  case arith::CmpIPredicate::sge:
+    return arith::CmpIPredicate::sle;
+  case arith::CmpIPredicate::ult:
+    return arith::CmpIPredicate::ugt;
+  case arith::CmpIPredicate::ule:
+    return arith::CmpIPredicate::uge;
+  case arith::CmpIPredicate::ugt:
+    return arith::CmpIPredicate::ult;
+  case arith::CmpIPredicate::uge:
+    return arith::CmpIPredicate::ule;
+  }
+  llvm_unreachable("unhandled CmpIPredicate");
+}
+
+static void propagateUnsignedUpperThroughAddSub(
+    Value x, __int128 U, SignedIntRange safe,
+    DenseMap<Value, SignedIntRange> &bounds,
+    llvm::SmallSetVector<Value, 8> &recordedKeys) {
+  if (auto add = x.getDefiningOp<arith::AddIOp>()) {
+    for (int i = 0; i < 2; ++i) {
+      APInt kInt;
+      if (!matchPattern(add->getOperand(i), m_ConstantInt(&kInt)))
+        continue;
+      __int128 k = static_cast<__int128>(kInt.getSExtValue());
+      SignedIntRange shifted{-k, U - k};
+      if (rangeContainedIn(shifted, safe))
+        intersectRange(bounds, recordedKeys, add->getOperand(1 - i), shifted);
+      break;
+    }
+  } else if (auto sub = x.getDefiningOp<arith::SubIOp>()) {
+    APInt kInt;
+    if (matchPattern(sub.getRhs(), m_ConstantInt(&kInt))) {
+      __int128 k = static_cast<__int128>(kInt.getSExtValue());
+      SignedIntRange shifted{k, U + k};
+      if (rangeContainedIn(shifted, safe))
+        intersectRange(bounds, recordedKeys, sub.getLhs(), shifted);
+    }
+  }
+}
+
+static void recordAssumedCmp(arith::CmpIOp cmp,
+                             DenseMap<Value, SignedIntRange> &bounds,
+                             llvm::SmallSetVector<Value, 8> &recordedKeys) {
+  Value x = cmp.getLhs();
+  Value cVal = cmp.getRhs();
+  arith::CmpIPredicate pred = cmp.getPredicate();
+  APInt cInt;
+  if (!matchPattern(cVal, m_ConstantInt(&cInt))) {
+    if (!matchPattern(x, m_ConstantInt(&cInt)))
+      return;
+    std::swap(x, cVal);
+    pred = swapCmpPredicate(pred);
+  }
+  Type ty = x.getType();
+  auto safeOr = getSafeSignedRange(ty);
+  if (!safeOr)
+    return;
+  SignedIntRange safe = *safeOr;
+  if (ty.isIndex() && !cInt.isSignedIntN(32))
+    return;
+
+  // For one-sided signed inequalities on `index`, the unbounded endpoint may
+  // reach 64-bit limits on 64-bit targets; do not fabricate 32-bit bounds.
+  SignedIntRange signedOpen =
+      ty.isIndex() ? SignedIntRange{static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::min()),
+                                    static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max())}
+                   : safe;
+
+  __int128 cSigned = static_cast<__int128>(cInt.getSExtValue());
+  __int128 cUnsigned = static_cast<__int128>(cInt.getZExtValue());
+  std::optional<SignedIntRange> implied;
+  bool isUnsignedUpper = false;
+  switch (pred) {
+  case arith::CmpIPredicate::ult:
+    if (cUnsigned > 0 && cUnsigned - 1 <= safe.hi) {
+      implied = SignedIntRange{0, cUnsigned - 1};
+      isUnsignedUpper = true;
+    }
+    break;
+  case arith::CmpIPredicate::ule:
+    if (cUnsigned <= safe.hi) {
+      implied = SignedIntRange{0, cUnsigned};
+      isUnsignedUpper = true;
+    }
+    break;
+  case arith::CmpIPredicate::slt:
+    if (cSigned > signedOpen.lo)
+      implied = SignedIntRange{signedOpen.lo, cSigned - 1};
+    break;
+  case arith::CmpIPredicate::sle:
+    implied = SignedIntRange{signedOpen.lo, cSigned};
+    break;
+  case arith::CmpIPredicate::sge:
+    implied = SignedIntRange{cSigned, signedOpen.hi};
+    break;
+  case arith::CmpIPredicate::sgt:
+    if (cSigned < signedOpen.hi)
+      implied = SignedIntRange{cSigned + 1, signedOpen.hi};
+    break;
+  case arith::CmpIPredicate::eq:
+    implied = SignedIntRange{cSigned, cSigned};
+    break;
+  default:
+    break;
+  }
+  if (!implied)
+    return;
+  intersectRange(bounds, recordedKeys, x, *implied);
+
+  // If `x = y + k` (or `y - k`) satisfies unsigned `0 <= x <= U` and the
+  // shifted interval `[0 - k, U - k]` (or `[k, U + k]`) lies completely inside
+  // the signed range of `ty`, modular congruence uniquely determines the signed
+  // range of `y` with no `nsw`/`nuw` needed.
+  if (!isUnsignedUpper || ty.isIndex())
+    return;
+  propagateUnsignedUpperThroughAddSub(x, implied->hi, safe, bounds,
+                                      recordedKeys);
+}
+
+static void
+recordPackedUnsignedUpper(Value x, __int128 xHi, SignedIntRange safe,
+                          DenseMap<Value, SignedIntRange> &bounds,
+                          llvm::SmallSetVector<Value, 8> &recordedKeys) {
+  if (xHi < 0 || xHi > safe.hi)
+    return;
+  intersectRange(bounds, recordedKeys, x, SignedIntRange{0, xHi});
+  if (!x.getType().isIndex())
+    propagateUnsignedUpperThroughAddSub(x, xHi, safe, bounds, recordedKeys);
+}
+
+// Collects integer range bounds from `llvm.intr.assume` ops that strictly
+// dominate `ctxOp` along its enclosing block/region chain.
+static void
+collectDominatingAssumedBounds(Operation *ctxOp,
+                               DenseMap<Value, SignedIntRange> &bounds) {
+  SmallVector<Value, 8> worklist;
+  Operation *cur = ctxOp;
+  while (cur && cur->getBlock()) {
+    Block *block = cur->getBlock();
+    Region *region = block->getParent();
+    if (!region || !mlir::mayHaveSSADominance(*region))
+      break;
+    for (Operation *prev = cur->getPrevNode(); prev; prev = prev->getPrevNode())
+      if (auto assumeOp = dyn_cast<LLVM::AssumeOp>(prev))
+        worklist.push_back(assumeOp.getCond());
+    Operation *parentOp = region->getParentOp();
+    if (!parentOp || parentOp->hasTrait<OpTrait::IsIsolatedFromAbove>())
+      break;
+    cur = parentOp;
+  }
+
+  DenseSet<Value> seen;
+  llvm::SmallSetVector<Value, 8> recordedKeys;
+  unsigned steps = 0;
+  while (!worklist.empty() && steps < 64) {
+    Value cond = worklist.pop_back_val();
+    if (!seen.insert(cond).second)
+      continue;
+    ++steps;
+    if (auto andOp = cond.getDefiningOp<arith::AndIOp>()) {
+      worklist.push_back(andOp.getLhs());
+      worklist.push_back(andOp.getRhs());
+      continue;
+    }
+    if (auto cmp = cond.getDefiningOp<arith::CmpIOp>())
+      recordAssumedCmp(cmp, bounds, recordedKeys);
+  }
+
+  // Recombine bounded quotient/remainder assumptions on a packed index `x`:
+  // - `divui(x, d) in [0, U]` => `x in [0, (U + 1) * d - 1]`.
+  // - `divsi(x, d) in [0, U]` and `remsi(x, d) in [0, d - 1]`
+  //   => `x in [0, (U + 1) * d - 1]`.
+  // - `r = x - q * d` (or `x + q * (-d)`) with `q in [0, U]` and `r in [0, R]`
+  //   where `U * d + R <= safe.hi` => `x in [0, U * d + R]` by mod-2^w
+  //   congruence (also handles LLVM-lowered `srem` = `x - sdiv(x, d) * d`).
+  SmallVector<Value, 8> initialKeys(recordedKeys.begin(), recordedKeys.end());
+  for (Value key : initialKeys) {
+    auto it = bounds.find(key);
+    if (it == bounds.end() || it->second.lo < 0 ||
+        it->second.lo > it->second.hi)
+      continue;
+    __int128 U = it->second.hi;
+    if (auto divUI = key.getDefiningOp<arith::DivUIOp>()) {
+      APInt dInt;
+      if (!matchPattern(divUI.getRhs(), m_ConstantInt(&dInt)) || dInt.isZero())
+        continue;
+      auto safeOr = getSafeSignedRange(divUI.getLhs().getType());
+      if (!safeOr ||
+          (divUI.getType().isIndex() && !isPortablePositiveIndexConst(dInt)))
+        continue;
+      __int128 d = static_cast<__int128>(dInt.getZExtValue());
+      if (d <= 0 || U > safeOr->hi / d)
+        continue;
+      recordPackedUnsignedUpper(divUI.getLhs(), (U + 1) * d - 1, *safeOr,
+                                bounds, recordedKeys);
+    } else if (auto divSI = key.getDefiningOp<arith::DivSIOp>()) {
+      APInt dInt;
+      if (!matchPattern(divSI.getRhs(), m_ConstantInt(&dInt)) ||
+          !dInt.isStrictlyPositive())
+        continue;
+      auto safeOr = getSafeSignedRange(divSI.getLhs().getType());
+      if (!safeOr ||
+          (divSI.getType().isIndex() && !isPortablePositiveIndexConst(dInt)))
+        continue;
+      __int128 d = static_cast<__int128>(dInt.getSExtValue());
+      if (d <= 0 || U > safeOr->hi / d)
+        continue;
+      bool remNonNeg = false;
+      for (Value remKey : initialKeys) {
+        auto remSI = remKey.getDefiningOp<arith::RemSIOp>();
+        if (!remSI || remSI.getLhs() != divSI.getLhs())
+          continue;
+        APInt rdInt;
+        if (!matchPattern(remSI.getRhs(), m_ConstantInt(&rdInt)) ||
+            rdInt != dInt)
+          continue;
+        auto remIt = bounds.find(remKey);
+        if (remIt != bounds.end() && remIt->second.lo >= 0 &&
+            remIt->second.lo <= remIt->second.hi && remIt->second.hi < d) {
+          remNonNeg = true;
+          break;
+        }
+      }
+      if (!remNonNeg)
+        continue;
+      recordPackedUnsignedUpper(divSI.getLhs(), (U + 1) * d - 1, *safeOr,
+                                bounds, recordedKeys);
+    } else if (!key.getType().isIndex()) {
+      // Match `key = subi(x, muli(q, d))` or `addi(x, muli(q, -d))`.
+      Value xVal = nullptr;
+      Value mulVal = nullptr;
+      bool isSub = false;
+      if (auto subOp = key.getDefiningOp<arith::SubIOp>()) {
+        xVal = subOp.getLhs();
+        mulVal = subOp.getRhs();
+        isSub = true;
+      } else if (auto addOp = key.getDefiningOp<arith::AddIOp>()) {
+        if (addOp.getRhs().getDefiningOp<arith::MulIOp>()) {
+          xVal = addOp.getLhs();
+          mulVal = addOp.getRhs();
+        } else if (addOp.getLhs().getDefiningOp<arith::MulIOp>()) {
+          xVal = addOp.getRhs();
+          mulVal = addOp.getLhs();
+        }
+      }
+      auto mulOp = mulVal ? mulVal.getDefiningOp<arith::MulIOp>() : nullptr;
+      if (!xVal || !mulOp)
+        continue;
+      auto safeOr = getSafeSignedRange(xVal.getType());
+      if (!safeOr)
+        continue;
+      for (int i = 0; i < 2; ++i) {
+        APInt dInt;
+        if (!matchPattern(mulOp->getOperand(i), m_ConstantInt(&dInt)))
+          continue;
+        __int128 rawD = static_cast<__int128>(dInt.getSExtValue());
+        __int128 d = isSub ? rawD : -rawD;
+        if (d <= 0)
+          continue;
+        Value qVal = mulOp->getOperand(1 - i);
+        auto qIt = bounds.find(qVal);
+        if (qIt == bounds.end() || qIt->second.lo < 0 ||
+            qIt->second.lo > qIt->second.hi)
+          continue;
+        __int128 qHi = qIt->second.hi;
+        __int128 prod = 0;
+        __int128 xHi = 0;
+        if (checkedMul128(qHi, d, prod) && checkedAdd128(prod, U, xHi) &&
+            xHi <= safeOr->hi) {
+          recordPackedUnsignedUpper(xVal, xHi, *safeOr, bounds, recordedKeys);
+        }
+        break;
+      }
+    }
+  }
+}
+
+static std::optional<SignedIntRange>
+getSignedRange(Value v, const DenseMap<Value, SignedIntRange> &assumed,
+               DenseMap<Value, std::optional<SignedIntRange>> &memo,
+               unsigned depth = 0);
+
+static std::optional<SignedIntRange>
+evalAffineExprRange(AffineExpr expr, unsigned numDims, ValueRange operands,
+                    const DenseMap<Value, SignedIntRange> &assumed,
+                    DenseMap<Value, std::optional<SignedIntRange>> &memo,
+                    unsigned depth) {
+  if (depth > 32)
+    return std::nullopt;
+  SignedIntRange indexSafe =
+      *getSafeSignedRange(IndexType::get(expr.getContext()));
+  if (auto cst = dyn_cast<AffineConstantExpr>(expr)) {
+    __int128 c = static_cast<__int128>(cst.getValue());
+    if (c < indexSafe.lo || c > indexSafe.hi)
+      return std::nullopt;
+    return SignedIntRange{c, c};
+  }
+  if (auto dim = dyn_cast<AffineDimExpr>(expr)) {
+    if (dim.getPosition() >= operands.size())
+      return std::nullopt;
+    auto r =
+        getSignedRange(operands[dim.getPosition()], assumed, memo, depth + 1);
+    if (!r || !rangeContainedIn(*r, indexSafe))
+      return std::nullopt;
+    return r;
+  }
+  if (auto sym = dyn_cast<AffineSymbolExpr>(expr)) {
+    unsigned idx = numDims + sym.getPosition();
+    if (idx >= operands.size())
+      return std::nullopt;
+    auto r = getSignedRange(operands[idx], assumed, memo, depth + 1);
+    if (!r || !rangeContainedIn(*r, indexSafe))
+      return std::nullopt;
+    return r;
+  }
+  auto bin = dyn_cast<AffineBinaryOpExpr>(expr);
+  if (!bin)
+    return std::nullopt;
+  auto lhs = evalAffineExprRange(bin.getLHS(), numDims, operands, assumed, memo,
+                                 depth + 1);
+  auto rhs = evalAffineExprRange(bin.getRHS(), numDims, operands, assumed, memo,
+                                 depth + 1);
+  if (!lhs || !rhs)
+    return std::nullopt;
+  if (bin.getKind() == AffineExprKind::Add) {
+    SignedIntRange sum{lhs->lo + rhs->lo, lhs->hi + rhs->hi};
+    if (!rangeContainedIn(sum, indexSafe))
+      return std::nullopt;
+    return sum;
+  }
+  if (bin.getKind() == AffineExprKind::Mul) {
+    __int128 p0 = lhs->lo * rhs->lo;
+    __int128 p1 = lhs->lo * rhs->hi;
+    __int128 p2 = lhs->hi * rhs->lo;
+    __int128 p3 = lhs->hi * rhs->hi;
+    SignedIntRange prod{std::min({p0, p1, p2, p3}), std::max({p0, p1, p2, p3})};
+    if (!rangeContainedIn(prod, indexSafe))
+      return std::nullopt;
+    return prod;
+  }
+  if (bin.getKind() == AffineExprKind::FloorDiv && rhs->lo == rhs->hi &&
+      rhs->lo > 0 && lhs->lo >= 0) {
+    return SignedIntRange{lhs->lo / rhs->lo, lhs->hi / rhs->lo};
+  }
+  if (bin.getKind() == AffineExprKind::Mod && rhs->lo == rhs->hi &&
+      rhs->lo > 0) {
+    __int128 hi = lhs->lo >= 0 ? std::min(lhs->hi, rhs->lo - 1) : rhs->lo - 1;
+    return SignedIntRange{0, hi};
+  }
+  return std::nullopt;
+}
+
+static void tightenRange(bool &hasBound, SignedIntRange &cur,
+                         SignedIntRange r) {
+  if (!hasBound) {
+    cur = r;
+    hasBound = true;
+  } else {
+    cur.lo = std::max(cur.lo, r.lo);
+    cur.hi = std::min(cur.hi, r.hi);
+  }
+}
+
+static std::optional<SignedIntRange>
+getSignedRange(Value v, const DenseMap<Value, SignedIntRange> &assumed,
+               DenseMap<Value, std::optional<SignedIntRange>> &memo,
+               unsigned depth) {
+  auto memoIt = memo.find(v);
+  if (memoIt != memo.end())
+    return memoIt->second;
+  if (depth > 32)
+    return std::nullopt;
+
+  auto safeOr = getSafeSignedRange(v.getType());
+  if (!safeOr)
+    return std::nullopt;
+  SignedIntRange safe = *safeOr;
+  bool hasBound = false;
+  SignedIntRange cur = safe;
+
+  if (auto it = assumed.find(v); it != assumed.end()) {
+    if (rangeContainedIn(it->second, safe))
+      tightenRange(hasBound, cur, it->second);
+  }
+
+  APInt cst;
+  if (matchPattern(v, m_ConstantInt(&cst))) {
+    if (!v.getType().isIndex() || cst.isSignedIntN(32)) {
+      __int128 c = static_cast<__int128>(cst.getSExtValue());
+      if (c >= safe.lo && c <= safe.hi)
+        tightenRange(hasBound, cur, SignedIntRange{c, c});
+    }
+  } else if (auto barg = dyn_cast<BlockArgument>(v)) {
+    Operation *parentOp = barg.getOwner()->getParentOp();
+    if (!parentOp) {
+      memo[v] = std::nullopt;
+      return std::nullopt;
+    }
+    if (auto afFor = dyn_cast<affine::AffineForOp>(parentOp)) {
+      if (afFor.getInductionVar() == barg) {
+        std::optional<__int128> lbMax;
+        for (AffineExpr e : afFor.getLowerBoundMap().getResults()) {
+          auto r = evalAffineExprRange(e, afFor.getLowerBoundMap().getNumDims(),
+                                       afFor.getLowerBoundOperands(), assumed,
+                                       memo, depth + 1);
+          if (r)
+            lbMax = lbMax ? std::max(*lbMax, r->lo) : r->lo;
+        }
+        std::optional<__int128> ubMin;
+        for (AffineExpr e : afFor.getUpperBoundMap().getResults()) {
+          auto r = evalAffineExprRange(e, afFor.getUpperBoundMap().getNumDims(),
+                                       afFor.getUpperBoundOperands(), assumed,
+                                       memo, depth + 1);
+          if (r)
+            ubMin = ubMin ? std::min(*ubMin, r->hi) : r->hi;
+        }
+        if (lbMax && ubMin && *lbMax <= *ubMin - 1) {
+          SignedIntRange r{*lbMax, *ubMin - 1};
+          if (rangeContainedIn(r, safe))
+            tightenRange(hasBound, cur, r);
+        }
+      }
+    } else if (auto afPar = dyn_cast<affine::AffineParallelOp>(parentOp)) {
+      unsigned pos = barg.getArgNumber();
+      std::optional<__int128> lbMax;
+      for (AffineExpr e : afPar.getLowerBoundMap(pos).getResults()) {
+        auto r = evalAffineExprRange(e, afPar.getLowerBoundsMap().getNumDims(),
+                                     afPar.getLowerBoundsOperands(), assumed,
+                                     memo, depth + 1);
+        if (r)
+          lbMax = lbMax ? std::max(*lbMax, r->lo) : r->lo;
+      }
+      std::optional<__int128> ubMin;
+      for (AffineExpr e : afPar.getUpperBoundMap(pos).getResults()) {
+        auto r = evalAffineExprRange(e, afPar.getUpperBoundsMap().getNumDims(),
+                                     afPar.getUpperBoundsOperands(), assumed,
+                                     memo, depth + 1);
+        if (r)
+          ubMin = ubMin ? std::min(*ubMin, r->hi) : r->hi;
+      }
+      if (lbMax && ubMin && *lbMax <= *ubMin - 1) {
+        SignedIntRange r{*lbMax, *ubMin - 1};
+        if (rangeContainedIn(r, safe))
+          tightenRange(hasBound, cur, r);
+      }
+    } else if (auto scfFor = dyn_cast<scf::ForOp>(parentOp)) {
+      if (scfFor.getInductionVar() == barg) {
+        auto lb =
+            getSignedRange(scfFor.getLowerBound(), assumed, memo, depth + 1);
+        auto ub =
+            getSignedRange(scfFor.getUpperBound(), assumed, memo, depth + 1);
+        auto step = getSignedRange(scfFor.getStep(), assumed, memo, depth + 1);
+        bool signSafe = !scfFor.getUnsignedCmp() ||
+                        (lb && ub && lb->lo >= 0 && ub->lo >= 0);
+        if (signSafe && lb && ub && step && step->lo > 0 &&
+            lb->lo <= ub->hi - 1) {
+          SignedIntRange r{lb->lo, ub->hi - 1};
+          if (rangeContainedIn(r, safe))
+            tightenRange(hasBound, cur, r);
+        }
+      }
+    } else if (auto scfPar = dyn_cast<scf::ParallelOp>(parentOp)) {
+      unsigned pos = barg.getArgNumber();
+      auto lb =
+          getSignedRange(scfPar.getLowerBound()[pos], assumed, memo, depth + 1);
+      auto ub =
+          getSignedRange(scfPar.getUpperBound()[pos], assumed, memo, depth + 1);
+      auto step =
+          getSignedRange(scfPar.getStep()[pos], assumed, memo, depth + 1);
+      if (lb && ub && step && step->lo > 0 && lb->lo <= ub->hi - 1) {
+        SignedIntRange r{lb->lo, ub->hi - 1};
+        if (rangeContainedIn(r, safe))
+          tightenRange(hasBound, cur, r);
+      }
+    }
+  } else if (auto castOp = v.getDefiningOp<arith::IndexCastOp>()) {
+    auto inR = getSignedRange(castOp.getIn(), assumed, memo, depth + 1);
+    SignedIntRange indexSafe =
+        *getSafeSignedRange(IndexType::get(v.getContext()));
+    if (inR && rangeContainedIn(*inR, safe) &&
+        rangeContainedIn(*inR, indexSafe))
+      tightenRange(hasBound, cur, *inR);
+  } else if (auto castOp = v.getDefiningOp<arith::IndexCastUIOp>()) {
+    auto inR = getSignedRange(castOp.getIn(), assumed, memo, depth + 1);
+    SignedIntRange indexSafe =
+        *getSafeSignedRange(IndexType::get(v.getContext()));
+    if (inR && inR->lo >= 0 && rangeContainedIn(*inR, safe) &&
+        rangeContainedIn(*inR, indexSafe))
+      tightenRange(hasBound, cur, *inR);
+  } else if (auto extOp = v.getDefiningOp<arith::ExtUIOp>()) {
+    if (auto srcIntTy = dyn_cast<IntegerType>(extOp.getIn().getType())) {
+      unsigned srcW = srcIntTy.getWidth();
+      if (srcW < 64) {
+        __int128 maxU = (static_cast<__int128>(1) << srcW) - 1;
+        if (maxU <= safe.hi)
+          tightenRange(hasBound, cur, SignedIntRange{0, maxU});
+      }
+    }
+    auto inR = getSignedRange(extOp.getIn(), assumed, memo, depth + 1);
+    if (inR && inR->lo >= 0 && rangeContainedIn(*inR, safe))
+      tightenRange(hasBound, cur, *inR);
+  } else if (auto extOp = v.getDefiningOp<arith::ExtSIOp>()) {
+    auto inR = getSignedRange(extOp.getIn(), assumed, memo, depth + 1);
+    if (inR && rangeContainedIn(*inR, safe))
+      tightenRange(hasBound, cur, *inR);
+  } else if (auto addOp = v.getDefiningOp<arith::AddIOp>()) {
+    auto lhs = getSignedRange(addOp.getLhs(), assumed, memo, depth + 1);
+    auto rhs = getSignedRange(addOp.getRhs(), assumed, memo, depth + 1);
+    if (lhs && rhs) {
+      SignedIntRange sum{lhs->lo + rhs->lo, lhs->hi + rhs->hi};
+      if (rangeContainedIn(sum, safe))
+        tightenRange(hasBound, cur, sum);
+    }
+  } else if (auto subOp = v.getDefiningOp<arith::SubIOp>()) {
+    auto lhs = getSignedRange(subOp.getLhs(), assumed, memo, depth + 1);
+    auto rhs = getSignedRange(subOp.getRhs(), assumed, memo, depth + 1);
+    if (lhs && rhs) {
+      SignedIntRange diff{lhs->lo - rhs->hi, lhs->hi - rhs->lo};
+      if (rangeContainedIn(diff, safe))
+        tightenRange(hasBound, cur, diff);
+    }
+  } else if (auto mulOp = v.getDefiningOp<arith::MulIOp>()) {
+    auto lhs = getSignedRange(mulOp.getLhs(), assumed, memo, depth + 1);
+    auto rhs = getSignedRange(mulOp.getRhs(), assumed, memo, depth + 1);
+    if (lhs && rhs) {
+      __int128 p0 = lhs->lo * rhs->lo;
+      __int128 p1 = lhs->lo * rhs->hi;
+      __int128 p2 = lhs->hi * rhs->lo;
+      __int128 p3 = lhs->hi * rhs->hi;
+      SignedIntRange prod{std::min({p0, p1, p2, p3}),
+                          std::max({p0, p1, p2, p3})};
+      if (rangeContainedIn(prod, safe))
+        tightenRange(hasBound, cur, prod);
+    }
+  } else if (auto divOp = v.getDefiningOp<arith::DivUIOp>()) {
+    APInt dInt;
+    if (matchPattern(divOp.getRhs(), m_ConstantInt(&dInt)) && !dInt.isZero() &&
+        (!v.getType().isIndex() || isPortablePositiveIndexConst(dInt))) {
+      __int128 d = static_cast<__int128>(dInt.getZExtValue());
+      auto lhs = getSignedRange(divOp.getLhs(), assumed, memo, depth + 1);
+      if (lhs && lhs->lo >= 0 && d > 0) {
+        SignedIntRange q{lhs->lo / d, lhs->hi / d};
+        if (rangeContainedIn(q, safe))
+          tightenRange(hasBound, cur, q);
+      }
+    }
+  } else if (auto remOp = v.getDefiningOp<arith::RemUIOp>()) {
+    APInt dInt;
+    if (matchPattern(remOp.getRhs(), m_ConstantInt(&dInt)) && !dInt.isZero() &&
+        (!v.getType().isIndex() || isPortablePositiveIndexConst(dInt))) {
+      __int128 d = static_cast<__int128>(dInt.getZExtValue());
+      if (d > 0 && d - 1 <= safe.hi) {
+        auto lhs = getSignedRange(remOp.getLhs(), assumed, memo, depth + 1);
+        __int128 hi = (lhs && lhs->lo >= 0) ? std::min(lhs->hi, d - 1) : d - 1;
+        tightenRange(hasBound, cur, SignedIntRange{0, hi});
+      }
+    }
+  } else if (auto divOp = v.getDefiningOp<arith::DivSIOp>()) {
+    APInt dInt;
+    if (matchPattern(divOp.getRhs(), m_ConstantInt(&dInt)) &&
+        dInt.isStrictlyPositive() &&
+        (!v.getType().isIndex() || isPortablePositiveIndexConst(dInt))) {
+      __int128 d = static_cast<__int128>(dInt.getSExtValue());
+      auto lhs = getSignedRange(divOp.getLhs(), assumed, memo, depth + 1);
+      if (lhs && lhs->lo >= 0 && d > 0) {
+        SignedIntRange q{lhs->lo / d, lhs->hi / d};
+        if (rangeContainedIn(q, safe))
+          tightenRange(hasBound, cur, q);
+      }
+    }
+  } else if (auto remOp = v.getDefiningOp<arith::RemSIOp>()) {
+    APInt dInt;
+    if (matchPattern(remOp.getRhs(), m_ConstantInt(&dInt)) &&
+        dInt.isStrictlyPositive() &&
+        (!v.getType().isIndex() || isPortablePositiveIndexConst(dInt))) {
+      __int128 d = static_cast<__int128>(dInt.getSExtValue());
+      auto lhs = getSignedRange(remOp.getLhs(), assumed, memo, depth + 1);
+      if (lhs && lhs->lo >= 0 && d > 0 && d - 1 <= safe.hi) {
+        __int128 hi = std::min(lhs->hi, d - 1);
+        tightenRange(hasBound, cur, SignedIntRange{0, hi});
+      }
+    }
+  } else if (auto applyOp = v.getDefiningOp<affine::AffineApplyOp>()) {
+    AffineMap map = applyOp.getAffineMap();
+    if (map.getNumResults() == 1) {
+      auto r = evalAffineExprRange(map.getResult(0), map.getNumDims(),
+                                   applyOp.getMapOperands(), assumed, memo,
+                                   depth + 1);
+      if (r && rangeContainedIn(*r, safe))
+        tightenRange(hasBound, cur, *r);
+    }
+  }
+
+  std::optional<SignedIntRange> result =
+      (hasBound && cur.lo <= cur.hi) ? std::optional<SignedIntRange>(cur)
+                                     : std::nullopt;
+  memo[v] = result;
+  return result;
+}
+
+struct BoundedSumTerm {
+  Value val;
+  __int128 coeff;
+  SignedIntRange range;
+};
+
+static bool canDecomposeInner(Value v) {
+  APInt cst;
+  if (matchPattern(v, m_ConstantInt(&cst)))
+    return true;
+  return isa_and_nonnull<arith::AddIOp, arith::SubIOp, arith::MulIOp,
+                         arith::IndexCastOp, arith::IndexCastUIOp,
+                         affine::AffineApplyOp>(v.getDefiningOp());
+}
+
+static bool
+collectNonWrappingSum(Value v, __int128 scale, __int128 divisor,
+                      const DenseMap<Value, SignedIntRange> &assumed,
+                      DenseMap<Value, std::optional<SignedIntRange>> &memo,
+                      SmallVectorImpl<BoundedSumTerm> &terms,
+                      __int128 &constSum, unsigned depth = 0);
+
+static bool
+decomposeLinearAffineExpr(AffineExpr expr, unsigned numDims,
+                          ValueRange operands, __int128 scale, __int128 divisor,
+                          const DenseMap<Value, SignedIntRange> &assumed,
+                          DenseMap<Value, std::optional<SignedIntRange>> &memo,
+                          SmallVectorImpl<BoundedSumTerm> &terms,
+                          __int128 &constSum, unsigned depth) {
+  if (depth > 32 || terms.size() >= 64)
+    return false;
+  auto r = evalAffineExprRange(expr, numDims, operands, assumed, memo, 0);
+  if (!r)
+    return false;
+  if (auto cst = dyn_cast<AffineConstantExpr>(expr)) {
+    __int128 prod = 0;
+    __int128 nextConst = 0;
+    if (!checkedMul128(scale, static_cast<__int128>(cst.getValue()), prod) ||
+        !checkedAdd128(constSum, prod, nextConst))
+      return false;
+    constSum = nextConst;
+    return true;
+  }
+  if (auto dim = dyn_cast<AffineDimExpr>(expr))
+    return collectNonWrappingSum(operands[dim.getPosition()], scale, divisor,
+                                 assumed, memo, terms, constSum, depth + 1);
+  if (auto sym = dyn_cast<AffineSymbolExpr>(expr))
+    return collectNonWrappingSum(operands[numDims + sym.getPosition()], scale,
+                                 divisor, assumed, memo, terms, constSum,
+                                 depth + 1);
+  auto bin = dyn_cast<AffineBinaryOpExpr>(expr);
+  if (!bin)
+    return false;
+  if (bin.getKind() == AffineExprKind::Add) {
+    return decomposeLinearAffineExpr(bin.getLHS(), numDims, operands, scale,
+                                     divisor, assumed, memo, terms, constSum,
+                                     depth + 1) &&
+           decomposeLinearAffineExpr(bin.getRHS(), numDims, operands, scale,
+                                     divisor, assumed, memo, terms, constSum,
+                                     depth + 1);
+  }
+  if (bin.getKind() == AffineExprKind::Mul) {
+    AffineExpr varSide = nullptr;
+    int64_t factor = 0;
+    if (auto rhsC = dyn_cast<AffineConstantExpr>(bin.getRHS())) {
+      varSide = bin.getLHS();
+      factor = rhsC.getValue();
+    } else if (auto lhsC = dyn_cast<AffineConstantExpr>(bin.getLHS())) {
+      varSide = bin.getRHS();
+      factor = lhsC.getValue();
+    }
+    if (varSide) {
+      __int128 lim = static_cast<__int128>(std::numeric_limits<int64_t>::max());
+      __int128 nextScale = 0;
+      if (checkedMul128(scale, static_cast<__int128>(factor), nextScale) &&
+          nextScale <= lim && nextScale >= -lim)
+        return decomposeLinearAffineExpr(varSide, numDims, operands, nextScale,
+                                         divisor, assumed, memo, terms,
+                                         constSum, depth + 1);
+    }
+  }
+  return false;
+}
+
+static bool
+collectNonWrappingSum(Value v, __int128 scale, __int128 divisor,
+                      const DenseMap<Value, SignedIntRange> &assumed,
+                      DenseMap<Value, std::optional<SignedIntRange>> &memo,
+                      SmallVectorImpl<BoundedSumTerm> &terms,
+                      __int128 &constSum, unsigned depth) {
+  if (depth > 32 || scale == 0 || terms.size() >= 64)
+    return false;
+  auto safeOr = getSafeSignedRange(v.getType());
+  auto r = getSignedRange(v, assumed, memo, 0);
+  if (!safeOr || !r || !rangeContainedIn(*r, *safeOr))
+    return false;
+  SignedIntRange safe = *safeOr;
+
+  APInt cst;
+  if (matchPattern(v, m_ConstantInt(&cst))) {
+    if (v.getType().isIndex() && !cst.isSignedIntN(32))
+      return false;
+    __int128 prod = 0;
+    __int128 nextConst = 0;
+    if (!checkedMul128(scale, static_cast<__int128>(cst.getSExtValue()),
+                       prod) ||
+        !checkedAdd128(constSum, prod, nextConst))
+      return false;
+    constSum = nextConst;
+    return true;
+  }
+
+  // Keep a directly assumed non-negative `add`/`sub` (like `k - 1` under
+  // `assume(ult(k - 1, 4))`) intact when scaled, so `(k - 1) * 1188` stays
+  // `(k - 1) * 22` instead of splitting into `k * 22 - 22`.
+  if (scale != 1 && r->lo >= 0 && assumed.count(v) &&
+      isa_and_nonnull<arith::AddIOp, arith::SubIOp>(v.getDefiningOp())) {
+    terms.push_back(BoundedSumTerm{v, scale, *r});
+    return true;
+  }
+
+  if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+    auto lhs = getSignedRange(add.getLhs(), assumed, memo, 0);
+    auto rhs = getSignedRange(add.getRhs(), assumed, memo, 0);
+    if (lhs && rhs &&
+        rangeContainedIn(SignedIntRange{lhs->lo + rhs->lo, lhs->hi + rhs->hi},
+                         safe)) {
+      size_t savedSize = terms.size();
+      __int128 savedConst = constSum;
+      if (collectNonWrappingSum(add.getLhs(), scale, divisor, assumed, memo,
+                                terms, constSum, depth + 1) &&
+          collectNonWrappingSum(add.getRhs(), scale, divisor, assumed, memo,
+                                terms, constSum, depth + 1))
+        return true;
+      terms.truncate(savedSize);
+      constSum = savedConst;
+    }
+  } else if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+    auto lhs = getSignedRange(sub.getLhs(), assumed, memo, 0);
+    auto rhs = getSignedRange(sub.getRhs(), assumed, memo, 0);
+    if (lhs && rhs &&
+        rangeContainedIn(SignedIntRange{lhs->lo - rhs->hi, lhs->hi - rhs->lo},
+                         safe)) {
+      size_t savedSize = terms.size();
+      __int128 savedConst = constSum;
+      if (collectNonWrappingSum(sub.getLhs(), scale, divisor, assumed, memo,
+                                terms, constSum, depth + 1) &&
+          collectNonWrappingSum(sub.getRhs(), -scale, divisor, assumed, memo,
+                                terms, constSum, depth + 1))
+        return true;
+      terms.truncate(savedSize);
+      constSum = savedConst;
+    }
+  } else if (auto mul = v.getDefiningOp<arith::MulIOp>()) {
+    for (int i = 0; i < 2; ++i) {
+      APInt kInt;
+      if (!matchPattern(mul->getOperand(i), m_ConstantInt(&kInt)))
+        continue;
+      if (v.getType().isIndex() && !kInt.isSignedIntN(32))
+        continue;
+      __int128 k = static_cast<__int128>(kInt.getSExtValue());
+      if (k == 0)
+        return true;
+      Value base = mul->getOperand(1 - i);
+      auto baseR = getSignedRange(base, assumed, memo, 0);
+      if (!baseR)
+        continue;
+      __int128 p0 = 0;
+      __int128 p1 = 0;
+      if (!checkedMul128(baseR->lo, k, p0) ||
+          !checkedMul128(baseR->hi, k, p1) ||
+          !rangeContainedIn(SignedIntRange{std::min(p0, p1), std::max(p0, p1)},
+                            safe))
+        continue;
+      __int128 lim = static_cast<__int128>(std::numeric_limits<int64_t>::max());
+      __int128 nextScale = 0;
+      if (!checkedMul128(scale, k, nextScale) || nextScale > lim ||
+          nextScale < -lim)
+        continue;
+      size_t savedSize = terms.size();
+      __int128 savedConst = constSum;
+      if (collectNonWrappingSum(base, nextScale, divisor, assumed, memo, terms,
+                                constSum, depth + 1))
+        return true;
+      terms.truncate(savedSize);
+      constSum = savedConst;
+      break;
+    }
+  } else if (isa_and_nonnull<arith::IndexCastOp, arith::IndexCastUIOp>(
+                 v.getDefiningOp())) {
+    Value in = v.getDefiningOp()->getOperand(0);
+    bool isUI = isa<arith::IndexCastUIOp>(v.getDefiningOp());
+    auto inR = getSignedRange(in, assumed, memo, 0);
+    SignedIntRange indexSafe =
+        *getSafeSignedRange(IndexType::get(v.getContext()));
+    if (inR && (!isUI || inR->lo >= 0) && rangeContainedIn(*inR, safe) &&
+        rangeContainedIn(*inR, indexSafe) && canDecomposeInner(in)) {
+      size_t savedSize = terms.size();
+      __int128 savedConst = constSum;
+      if (collectNonWrappingSum(in, scale, divisor, assumed, memo, terms,
+                                constSum, depth + 1))
+        return true;
+      terms.truncate(savedSize);
+      constSum = savedConst;
+    }
+  } else if (auto apply = v.getDefiningOp<affine::AffineApplyOp>()) {
+    // Only decompose an `affine.apply` when every variable term it produces is
+    // an exact multiple of `divisor` (e.g. `k * 1188 - 1`). Leaving other
+    // multi-IV `affine.apply` expressions intact preserves grid maps for
+    // parallel-loop collapsing (`affine.if` elimination).
+    AffineMap map = apply.getAffineMap();
+    if (map.getNumResults() == 1) {
+      size_t savedSize = terms.size();
+      __int128 savedConst = constSum;
+      if (decomposeLinearAffineExpr(
+              map.getResult(0), map.getNumDims(), apply.getMapOperands(), scale,
+              divisor, assumed, memo, terms, constSum, depth + 1)) {
+        bool allDivisible = true;
+        for (size_t idx = savedSize; idx < terms.size(); ++idx) {
+          if (terms[idx].coeff % divisor != 0) {
+            allDivisible = false;
+            break;
+          }
+        }
+        if (allDivisible)
+          return true;
+      }
+      terms.truncate(savedSize);
+      constSum = savedConst;
+    }
+  }
+
+  terms.push_back(BoundedSumTerm{v, scale, *r});
+  return true;
+}
+
+static std::optional<SignedIntRange>
+checkedTermScaledRange(const BoundedSumTerm &t) {
+  __int128 a = 0;
+  __int128 b = 0;
+  if (!checkedMul128(t.coeff, t.range.lo, a) ||
+      !checkedMul128(t.coeff, t.range.hi, b))
+    return std::nullopt;
+  return SignedIntRange{std::min(a, b), std::max(a, b)};
+}
+
+static SignedIntRange termScaledRange(const BoundedSumTerm &t) {
+  __int128 a = t.coeff * t.range.lo;
+  __int128 b = t.coeff * t.range.hi;
+  return SignedIntRange{std::min(a, b), std::max(a, b)};
+}
+
+// Validates that materializing `constPart + sum(terms)` in type `ty` never
+// overflows `[safe.lo, safe.hi]` at any intermediate op.
+static bool validateMaterializedSum(ArrayRef<BoundedSumTerm> terms,
+                                    __int128 constPart, Type ty,
+                                    SignedIntRange safe) {
+  SignedIntRange indexSafe =
+      *getSafeSignedRange(IndexType::get(ty.getContext()));
+  if (constPart < safe.lo || constPart > safe.hi)
+    return false;
+  bool hasAcc = false;
+  SignedIntRange acc{0, 0};
+  for (const BoundedSumTerm &t : terms) {
+    if (t.val.getType() != ty) {
+      if (!t.val.getType().isIndex() && !ty.isIndex())
+        return false;
+      if (!rangeContainedIn(t.range, safe) ||
+          !rangeContainedIn(t.range, indexSafe))
+        return false;
+    }
+    if (t.coeff < safe.lo || t.coeff > safe.hi)
+      return false;
+    SignedIntRange tr = termScaledRange(t);
+    if (!rangeContainedIn(tr, safe))
+      return false;
+    if (!hasAcc) {
+      acc = tr;
+      hasAcc = true;
+    } else {
+      acc = SignedIntRange{acc.lo + tr.lo, acc.hi + tr.hi};
+      if (!rangeContainedIn(acc, safe))
+        return false;
+    }
+  }
+  if (constPart != 0) {
+    if (!hasAcc) {
+      acc = SignedIntRange{constPart, constPart};
+    } else {
+      acc = SignedIntRange{acc.lo + constPart, acc.hi + constPart};
+      if (!rangeContainedIn(acc, safe))
+        return false;
+    }
+  }
+  return true;
+}
+
+static Value materializeBoundedSum(ArrayRef<BoundedSumTerm> sumTerms,
+                                   __int128 constPart, Type ty,
+                                   SignedIntRange safe, Location loc,
+                                   PatternRewriter &rewriter) {
+  unsigned bitWidth = ty.isIndex() ? IndexType::kInternalStorageBitWidth
+                                   : cast<IntegerType>(ty).getWidth();
+  Value acc = nullptr;
+  SignedIntRange accRange{0, 0};
+  for (const BoundedSumTerm &t : sumTerms) {
+    Value v = t.val;
+    if (v.getType() != ty)
+      v = arith::IndexCastOp::create(rewriter, loc, ty, v);
+    SignedIntRange tr = termScaledRange(t);
+    Value termVal = v;
+    if (t.coeff == -1 && acc) {
+      acc = arith::SubIOp::create(rewriter, loc, acc, v);
+      accRange =
+          SignedIntRange{accRange.lo - t.range.hi, accRange.hi - t.range.lo};
+      continue;
+    }
+    if (t.coeff != 1) {
+      Value c = createConstIntOrIndex(
+          rewriter, loc, ty,
+          APInt(bitWidth, static_cast<int64_t>(t.coeff), /*isSigned=*/true));
+      auto mul = arith::MulIOp::create(rewriter, loc, v, c);
+      if (t.coeff > 0 && t.range.lo >= 0 && tr.hi <= safe.hi)
+        mul.setOverflowFlags(IntegerOverflowFlags::nuw);
+      termVal = mul;
+    }
+    if (!acc) {
+      acc = termVal;
+      accRange = tr;
+    } else {
+      auto add = arith::AddIOp::create(rewriter, loc, acc, termVal);
+      if (accRange.lo >= 0 && tr.lo >= 0 && accRange.hi + tr.hi <= safe.hi)
+        add.setOverflowFlags(IntegerOverflowFlags::nuw);
+      acc = add;
+      accRange = SignedIntRange{accRange.lo + tr.lo, accRange.hi + tr.hi};
+    }
+  }
+  if (!acc) {
+    return createConstIntOrIndex(
+        rewriter, loc, ty,
+        APInt(bitWidth, static_cast<int64_t>(constPart), /*isSigned=*/true));
+  }
+  if (constPart != 0) {
+    Value c = createConstIntOrIndex(
+        rewriter, loc, ty,
+        APInt(bitWidth, static_cast<int64_t>(constPart), /*isSigned=*/true));
+    auto add = arith::AddIOp::create(rewriter, loc, acc, c);
+    if (accRange.lo >= 0 && constPart > 0 && accRange.hi + constPart <= safe.hi)
+      add.setOverflowFlags(IntegerOverflowFlags::nuw);
+    acc = add;
+  }
+  return acc;
+}
+
+// When the bounded remainder expression is a non-trivial affine linear
+// combination over valid affine dims/symbols of `op`'s enclosing affine scope,
+// materialize `rem`/`div` directly as `affine.apply` (`mod d` / `floordiv d`)
+// so enclosing `affine.if` domain simplification can simplify it. Leave bare
+// single-IV expressions (`1 * iv + 0`) as `arith.remui`/`arith.divui` so
+// `SplitParallelInductions` continues to match them directly.
+static Value tryMaterializeAffineDivOrRem(Operation *op,
+                                          ArrayRef<BoundedSumTerm> rTerms,
+                                          __int128 constRem, __int128 d,
+                                          bool isRem,
+                                          PatternRewriter &rewriter) {
+  if (!op->getResult(0).getType().isIndex() || rTerms.empty())
+    return nullptr;
+  if (rTerms.size() == 1 && rTerms[0].coeff == 1 && constRem == 0)
+    return nullptr;
+  Region *scope = affine::getAffineScope(op);
+  if (!scope)
+    return nullptr;
+  if (d <= 0 || d > std::numeric_limits<int64_t>::max() ||
+      constRem < std::numeric_limits<int64_t>::min() ||
+      constRem > std::numeric_limits<int64_t>::max())
+    return nullptr;
+  SmallVector<Value> dims;
+  SmallVector<Value> syms;
+  MLIRContext *ctx = rewriter.getContext();
+  AffineExpr expr = getAffineConstantExpr(static_cast<int64_t>(constRem), ctx);
+  for (const BoundedSumTerm &t : rTerms) {
+    if (!t.val.getType().isIndex() ||
+        t.coeff < std::numeric_limits<int64_t>::min() ||
+        t.coeff > std::numeric_limits<int64_t>::max())
+      return nullptr;
+    AffineExpr varExpr;
+    if (affine::isValidDim(t.val, scope)) {
+      varExpr = getAffineDimExpr(dims.size(), ctx);
+      dims.push_back(t.val);
+    } else if (affine::isValidSymbol(t.val, scope)) {
+      varExpr = getAffineSymbolExpr(syms.size(), ctx);
+      syms.push_back(t.val);
+    } else {
+      return nullptr;
+    }
+    expr = expr + varExpr * static_cast<int64_t>(t.coeff);
+  }
+  int64_t div64 = static_cast<int64_t>(d);
+  AffineExpr resExpr = isRem ? (expr % div64) : expr.floorDiv(div64);
+  AffineMap map = AffineMap::get(dims.size(), syms.size(), resExpr);
+  SmallVector<Value> operands;
+  operands.append(dims.begin(), dims.end());
+  operands.append(syms.begin(), syms.end());
+  affine::canonicalizeMapAndOperands(&map, &operands);
+  return affine::AffineApplyOp::create(rewriter, op->getLoc(), map, operands);
+}
+
+static LogicalResult tryOptimizeBoundedRemOrDiv(Operation *op, Value lhs,
+                                                Value rhs,
+                                                const APInt &constDiv,
+                                                bool isRem,
+                                                PatternRewriter &rewriter) {
+  Type ty = op->getResult(0).getType();
+  auto safeOr = getSafeSignedRange(ty);
+  if (!safeOr)
+    return failure();
+  SignedIntRange safe = *safeOr;
+  if (ty.isIndex()) {
+    if (!isPortablePositiveIndexConst(constDiv))
+      return failure();
+  } else if (!constDiv.isStrictlyPositive()) {
+    return failure();
+  }
+  __int128 d = static_cast<__int128>(constDiv.getZExtValue());
+  if (d <= 0 || d > safe.hi)
+    return failure();
+
+  DenseMap<Value, SignedIntRange> assumed;
+  collectDominatingAssumedBounds(op, assumed);
+  if (assumed.empty())
+    return failure();
+  DenseMap<Value, std::optional<SignedIntRange>> memo;
+
+  auto lhsRange = getSignedRange(lhs, assumed, memo);
+  if (lhsRange && lhsRange->lo >= 0 && lhsRange->hi < d) {
+    if (isRem) {
+      rewriter.replaceOp(op, lhs);
+    } else {
+      rewriter.replaceOpWithNewOp<arith::ConstantOp>(op,
+                                                     rewriter.getZeroAttr(ty));
+    }
+    return success();
+  }
+
+  SmallVector<BoundedSumTerm> rawTerms;
+  __int128 constSum = 0;
+  if (!collectNonWrappingSum(lhs, 1, d, assumed, memo, rawTerms, constSum))
+    return failure();
+
+  // Merge duplicate SSA terms so canceling/reassociated terms combine cleanly
+  // before checking non-negativity (e.g. `(16*a + b) + (-16*a + 16*c)` has a
+  // negative interval lower bound before cancellation, yet is non-negative).
+  SmallVector<BoundedSumTerm> merged;
+  for (const BoundedSumTerm &t : rawTerms) {
+    bool found = false;
+    for (BoundedSumTerm &m : merged) {
+      if (m.val == t.val) {
+        __int128 nextCoeff = 0;
+        if (!checkedAdd128(m.coeff, t.coeff, nextCoeff))
+          return failure();
+        m.coeff = nextCoeff;
+        found = true;
+        break;
+      }
+    }
+    if (!found)
+      merged.push_back(t);
+  }
+
+  __int128 mergedLo = constSum;
+  __int128 mergedHi = constSum;
+  for (const BoundedSumTerm &t : merged) {
+    if (t.coeff == 0)
+      continue;
+    auto tr = checkedTermScaledRange(t);
+    if (!tr || !checkedAdd128(mergedLo, tr->lo, mergedLo) ||
+        !checkedAdd128(mergedHi, tr->hi, mergedHi))
+      return failure();
+  }
+  if (mergedLo < 0 || mergedHi > safe.hi)
+    return failure();
+  if (mergedHi < d) {
+    if (isRem) {
+      rewriter.replaceOp(op, lhs);
+    } else {
+      rewriter.replaceOpWithNewOp<arith::ConstantOp>(op,
+                                                     rewriter.getZeroAttr(ty));
+    }
+    return success();
+  }
+
+  SmallVector<BoundedSumTerm> qTerms;
+  SmallVector<BoundedSumTerm> rTerms;
+  __int128 qLo = 0, qHi = 0;
+  __int128 rLo = 0, rHi = 0;
+  for (const BoundedSumTerm &t : merged) {
+    if (t.coeff == 0)
+      continue;
+    if (t.coeff % d == 0) {
+      BoundedSumTerm qt{t.val, t.coeff / d, t.range};
+      auto qr = checkedTermScaledRange(qt);
+      if (!qr || !checkedAdd128(qLo, qr->lo, qLo) ||
+          !checkedAdd128(qHi, qr->hi, qHi))
+        return failure();
+      qTerms.push_back(qt);
+    } else {
+      auto rr = checkedTermScaledRange(t);
+      if (!rr || !checkedAdd128(rLo, rr->lo, rLo) ||
+          !checkedAdd128(rHi, rr->hi, rHi))
+        return failure();
+      rTerms.push_back(t);
+    }
+  }
+
+  __int128 minPossibleRem = 0;
+  if (!checkedAdd128(rLo, constSum, minPossibleRem))
+    return failure();
+  // Euclidean floor division: minPossibleRem = qConst * d + rem with
+  // 0 <= rem < d, so `finalRLo = rLo + constRem >= 0` even when `constSum < 0`
+  // (e.g. from distributing `(k - 1) * 1188` or reassociated `- 1`).
+  __int128 qConst = 0;
+  if (minPossibleRem >= 0) {
+    qConst = minPossibleRem / d;
+  } else {
+    __int128 negMin = 0;
+    __int128 adj = 0;
+    if (!checkedSub128(0, minPossibleRem, negMin) ||
+        !checkedAdd128(negMin, d - 1, adj))
+      return failure();
+    qConst = -(adj / d);
+  }
+  __int128 qConstMulD = 0;
+  __int128 constRem = 0;
+  if (!checkedMul128(qConst, d, qConstMulD) ||
+      !checkedSub128(constSum, qConstMulD, constRem))
+    return failure();
+
+  __int128 finalRLo = 0, finalRHi = 0, finalQLo = 0, finalQHi = 0;
+  if (!checkedAdd128(rLo, constRem, finalRLo) ||
+      !checkedAdd128(rHi, constRem, finalRHi) ||
+      !checkedAdd128(qLo, qConst, finalQLo) ||
+      !checkedAdd128(qHi, qConst, finalQHi))
+    return failure();
+  if (finalRLo < 0 || finalRHi > safe.hi || finalQLo < 0 || finalQHi > safe.hi)
+    return failure();
+
+  // Require real progress: either eliminate the div/rem (`finalRHi < d`),
+  // strip at least one non-constant multiple of `d` (`!qTerms.empty()`),
+  // reduce an existing non-zero constant offset (`constSum != 0 && qConst !=
+  // 0`, which moves `finalRLo` into `[0, d - 1]` so it fires at most once), or
+  // cancel duplicate terms.
+  if (finalRHi >= d && qTerms.empty() && !(constSum != 0 && qConst != 0) &&
+      rTerms.size() >= rawTerms.size())
+    return failure();
+
+  // Validate materialization before emitting any IR.
+  if (isRem) {
+    if (finalRHi >= d) {
+      if (Value affRem = tryMaterializeAffineDivOrRem(
+              op, rTerms, constRem, d, /*isRem=*/true, rewriter)) {
+        rewriter.replaceOp(op, affRem);
+        return success();
+      }
+    }
+    if (!validateMaterializedSum(rTerms, constRem, ty, safe))
+      return failure();
+    Value remVal = materializeBoundedSum(rTerms, constRem, ty, safe,
+                                         op->getLoc(), rewriter);
+    if (finalRHi < d) {
+      rewriter.replaceOp(op, remVal);
+    } else {
+      rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, remVal, rhs);
+    }
+    return success();
+  }
+
+  if (!validateMaterializedSum(qTerms, qConst, ty, safe))
+    return failure();
+  Value affDiv = nullptr;
+  if (finalRHi >= d) {
+    affDiv = tryMaterializeAffineDivOrRem(op, rTerms, constRem, d,
+                                          /*isRem=*/false, rewriter);
+    if (!affDiv && !validateMaterializedSum(rTerms, constRem, ty, safe))
+      return failure();
+  }
+
+  if (finalRHi < d) {
+    Value quotVal =
+        materializeBoundedSum(qTerms, qConst, ty, safe, op->getLoc(), rewriter);
+    rewriter.replaceOp(op, quotVal);
+    return success();
+  }
+  Value remDiv = affDiv;
+  if (!remDiv) {
+    Value remVal = materializeBoundedSum(rTerms, constRem, ty, safe,
+                                         op->getLoc(), rewriter);
+    remDiv = arith::DivUIOp::create(rewriter, op->getLoc(), remVal, rhs);
+  }
+  if (qTerms.empty() && qConst == 0) {
+    rewriter.replaceOp(op, remDiv);
+    return success();
+  }
+  Value quotVal =
+      materializeBoundedSum(qTerms, qConst, ty, safe, op->getLoc(), rewriter);
+  auto add = rewriter.replaceOpWithNewOp<arith::AddIOp>(op, quotVal, remDiv);
+  add.setOverflowFlags(IntegerOverflowFlags::nuw);
+  return success();
+}
+
+template <typename OpTy, bool IsRem>
+struct OptimizeBoundedSignedDivRem : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    if (!op.getType().isIntOrIndex())
+      return failure();
+    APInt divisorVal;
+    if (!matchPattern(op.getRhs(), m_ConstantInt(&divisorVal)) ||
+        !divisorVal.isStrictlyPositive())
+      return failure();
+    return tryOptimizeBoundedRemOrDiv(op, op.getLhs(), op.getRhs(), divisorVal,
+                                      IsRem, rewriter);
+  }
+};
+
 struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
   using OpRewritePattern<arith::RemUIOp>::OpRewritePattern;
 
@@ -4881,39 +6172,43 @@ struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
     }
     auto [innerLhs, peeledCast] =
         peelLosslessIndexCastUI(op.getLhs(), constDiv);
-    AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
-    if (!sum)
-      return failure();
-    // (a * (q * d) + b) urem d == b urem d needs the sum's low bits to be
-    // exactly b's. For d a power of two that holds however anything wraps:
-    // a * (q * d) leaves the low log2(d) bits untouched. For any other d a
-    // wrap shifts the residue by 2^bitwidth mod d, which is nonzero, so the
-    // multiply must be nuw and the add must not wrap unsigned either --
-    // carrying the flag, or adding two provably nonnegative values, whose sum
-    // stays below 2^bitwidth.
-    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
-    bool sumNoUnsignedWrap =
-        bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw) ||
-        (!peeledCast && valueCmp(Cmp::GE, sum.getLhs(), 0) &&
-         valueCmp(Cmp::GE, sum.getRhs(), 0));
-    if (!powerOfTwoDivisor && !sumNoUnsignedWrap)
-      return failure();
-    for (int i = 0; i < 2; i++) {
-      auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
-      if (!val)
-        continue;
-      if (!matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast))
-        continue;
-      if (!powerOfTwoDivisor && !bitEnumContainsAll(val.getOverflowFlags(),
-                                                    IntegerOverflowFlags::nuw))
-        continue;
-      Value rem = sum->getOperand(1 - i);
-      if (peeledCast)
-        rem = arith::IndexCastUIOp::create(rewriter, op.getLoc(), op.getType(),
-                                           rem);
-      rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, rem, op.getRhs());
-      return success();
+    if (auto sum = innerLhs.getDefiningOp<arith::AddIOp>()) {
+      // (a * (q * d) + b) urem d == b urem d needs the sum's low bits to be
+      // exactly b's. For d a power of two that holds however anything wraps:
+      // a * (q * d) leaves the low log2(d) bits untouched. For any other d a
+      // wrap shifts the residue by 2^bitwidth mod d, which is nonzero, so the
+      // multiply must be nuw and the add must not wrap unsigned either --
+      // carrying the flag, or adding two provably nonnegative values, whose sum
+      // stays below 2^bitwidth.
+      bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
+      bool sumNoUnsignedWrap =
+          bitEnumContainsAll(sum.getOverflowFlags(),
+                             IntegerOverflowFlags::nuw) ||
+          (!peeledCast && valueCmp(Cmp::GE, sum.getLhs(), 0) &&
+           valueCmp(Cmp::GE, sum.getRhs(), 0));
+      if (powerOfTwoDivisor || sumNoUnsignedWrap) {
+        for (int i = 0; i < 2; i++) {
+          auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
+          if (!val)
+            continue;
+          if (!matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast))
+            continue;
+          if (!powerOfTwoDivisor &&
+              !bitEnumContainsAll(val.getOverflowFlags(),
+                                  IntegerOverflowFlags::nuw))
+            continue;
+          Value rem = sum->getOperand(1 - i);
+          if (peeledCast)
+            rem = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
+                                               op.getType(), rem);
+          rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, rem, op.getRhs());
+          return success();
+        }
+      }
     }
+    if (constDiv)
+      return tryOptimizeBoundedRemOrDiv(op, op.getLhs(), op.getRhs(), *constDiv,
+                                        /*isRem=*/true, rewriter);
     return failure();
   }
 };
@@ -4936,60 +6231,64 @@ struct OptimizeDiv : public OpRewritePattern<arith::DivUIOp> {
     }
     auto [innerLhs, peeledCast] =
         peelLosslessIndexCastUI(op.getLhs(), constDiv);
-    AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
-    if (!sum)
-      return failure();
-    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
-    bool sumNuw =
-        bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw);
-    for (int i = 0; i < 2; i++) {
-      auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
-      if (!val || !bitEnumContainsAll(val.getOverflowFlags(),
-                                      IntegerOverflowFlags::nuw))
-        continue;
-      auto matched =
-          matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast);
-      if (!matched)
-        continue;
-      auto [base, scale] = *matched;
-      Value other = sum->getOperand(1 - i);
-      // Check if `0 <= other < rhs`: then `other udiv rhs == 0`, and when `rhs`
-      // is a power of two and `a * (q * rhs)` is nuw, `a * (q * rhs) <= 2^w -
-      // rhs`, so adding `other < rhs` cannot wrap unsigned even without `nuw`
-      // on `sum`.
-      bool otherLessThanDivisor =
-          valueCmp(Cmp::GE, other, 0) &&
-          (constDiv ? (constDiv->isStrictlyPositive() &&
-                       valueCmp(Cmp::LT, other, ValueOrInt(*constDiv)))
-                    : valueCmp(Cmp::LT, other, op.getRhs()));
-      if (!sumNuw && !(powerOfTwoDivisor && otherLessThanDivisor))
-        continue;
-      Value quot = base;
-      if (!scale.isOne()) {
-        Value scaleVal =
-            createConstIntOrIndex(rewriter, op.getLoc(), base.getType(), scale);
-        auto mul = arith::MulIOp::create(rewriter, op.getLoc(), base, scaleVal);
-        mul.setOverflowFlags(IntegerOverflowFlags::nuw);
-        quot = mul;
-      }
-      if (peeledCast)
-        quot = arith::IndexCastUIOp::create(rewriter, op.getLoc(), op.getType(),
-                                            quot);
-      if (otherLessThanDivisor) {
-        rewriter.replaceOp(op, quot);
+    if (auto sum = innerLhs.getDefiningOp<arith::AddIOp>()) {
+      bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
+      bool sumNuw =
+          bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw);
+      for (int i = 0; i < 2; i++) {
+        auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
+        if (!val || !bitEnumContainsAll(val.getOverflowFlags(),
+                                        IntegerOverflowFlags::nuw))
+          continue;
+        auto matched =
+            matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast);
+        if (!matched)
+          continue;
+        auto [base, scale] = *matched;
+        Value other = sum->getOperand(1 - i);
+        // Check if `0 <= other < rhs`: then `other udiv rhs == 0`, and when
+        // `rhs` is a power of two and `a * (q * rhs)` is nuw, `a * (q * rhs)
+        // <= 2^w - rhs`, so adding `other < rhs` cannot wrap unsigned even
+        // without `nuw` on `sum`.
+        bool otherLessThanDivisor =
+            valueCmp(Cmp::GE, other, 0) &&
+            (constDiv ? (constDiv->isStrictlyPositive() &&
+                         valueCmp(Cmp::LT, other, ValueOrInt(*constDiv)))
+                      : valueCmp(Cmp::LT, other, op.getRhs()));
+        if (!sumNuw && !(powerOfTwoDivisor && otherLessThanDivisor))
+          continue;
+        Value quot = base;
+        if (!scale.isOne()) {
+          Value scaleVal = createConstIntOrIndex(rewriter, op.getLoc(),
+                                                 base.getType(), scale);
+          auto mul =
+              arith::MulIOp::create(rewriter, op.getLoc(), base, scaleVal);
+          mul.setOverflowFlags(IntegerOverflowFlags::nuw);
+          quot = mul;
+        }
+        if (peeledCast)
+          quot = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
+                                              op.getType(), quot);
+        if (otherLessThanDivisor) {
+          rewriter.replaceOp(op, quot);
+          return success();
+        }
+        Value otherVal =
+            peeledCast ? arith::IndexCastUIOp::create(rewriter, op.getLoc(),
+                                                      op.getType(), other)
+                             .getResult()
+                       : other;
+        Value otherDiv = arith::DivUIOp::create(rewriter, op.getLoc(), otherVal,
+                                                op.getRhs());
+        auto add =
+            rewriter.replaceOpWithNewOp<arith::AddIOp>(op, quot, otherDiv);
+        add.setOverflowFlags(IntegerOverflowFlags::nuw);
         return success();
       }
-      Value otherVal = peeledCast
-                           ? arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                                          op.getType(), other)
-                                 .getResult()
-                           : other;
-      Value otherDiv =
-          arith::DivUIOp::create(rewriter, op.getLoc(), otherVal, op.getRhs());
-      auto add = rewriter.replaceOpWithNewOp<arith::AddIOp>(op, quot, otherDiv);
-      add.setOverflowFlags(IntegerOverflowFlags::nuw);
-      return success();
     }
+    if (constDiv)
+      return tryOptimizeBoundedRemOrDiv(op, op.getLhs(), op.getRhs(), *constDiv,
+                                        /*isRem=*/false, rewriter);
     return failure();
   }
 };
@@ -9355,6 +10654,8 @@ void mlir::enzyme::populateAffineCFGPatterns(
           CombineAffineIfs, MergeNestedAffineParallelLoops,
           PrepMergeNestedAffineParallelLoops, MergeNestedAffineParallelIf,
           MergeParallelInductions, OptimizeRem, OptimizeDiv,
+          OptimizeBoundedSignedDivRem<arith::DivSIOp, /*IsRem=*/false>,
+          OptimizeBoundedSignedDivRem<arith::RemSIOp, /*IsRem=*/true>,
           CanonicalieForBounds, SinkStoreInIf, SinkStoreInAffineIf,
           ParallelSumPlusZero, ExtremumUnderAffineIf, CarriedInduction,
           ExtremumInAffineLoop<AffineForOp>,
@@ -10586,7 +11887,7 @@ static bool isLoopMemoryParallel(AffineForOp forOp,
     } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
       if (!isLocallyDefined(load.getMemRef(), forOp))
         opaqueReads.push_back(load);
-    } else if (!isStructural(op) &&
+    } else if (!isStructural(op) && !isa<LLVM::AssumeOp>(op) &&
                !hasSingleEffect<MemoryEffects::Allocate>(op) &&
                !isMemoryEffectFree(op)) {
       // Alloc-like ops inside `forOp` are fine (they don't impact
@@ -11043,7 +12344,7 @@ isLoopMemoryLockStepExecutable(AffineForOp forOp,
       if (!isLocallyDefined(writeOp.getMemRef(), forOp))
         loadAndStoreOps.push_back(op);
     } else if (!isa<AffineForOp, AffineYieldOp, AffineIfOp, scf::IfOp,
-                    scf::YieldOp>(op)) {
+                    scf::YieldOp, LLVM::AssumeOp>(op)) {
       if (!isReadNone(op))
         return WalkResult::interrupt();
       onlyThoseEffects &= isMemoryEffectFree(op);

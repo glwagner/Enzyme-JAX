@@ -1395,6 +1395,13 @@ public:
     return emptyOnDomain(isl_aff_lt_set(isl_aff_copy(aff), zero));
   }
 
+  // Whether `aff` is strictly positive on every point of the domain.
+  bool posOnDomain(__isl_keep isl_aff *aff) const {
+    isl_aff *zero = isl_aff_val_on_domain(isl_aff_get_domain_local_space(aff),
+                                          isl_val_zero(ctx));
+    return emptyOnDomain(isl_aff_le_set(isl_aff_copy(aff), zero));
+  }
+
   // Set dimensions are the induction variables, parameters the symbols and
   // the values compositions stopped at.
   isl_set *set = nullptr;
@@ -1411,6 +1418,22 @@ private:
       return failure();
     return (*exprs)[0];
   }
+
+  // Checks that any `divsi`/`remsi`/`divui`/`remui`/`shrui`/`extui`/
+  // `index_castui` or lowered-div `select` reached when composing `value`
+  // agrees with `fully2ComposeAffineMapAndOperands`'s signed Euclidean
+  // `floordiv`/`mod` and value-preserving cast model on this domain.
+  bool hasValidDivRemSign(Value value,
+                          const DenseMap<Value, Value> *substitution,
+                          DenseSet<Value> &visited, unsigned depth = 0);
+
+  bool valueHasValidSign(Value value,
+                         const DenseMap<Value, Value> *substitution,
+                         unsigned depth, bool strict);
+
+  FailureOr<SmallVector<AffineExpr>>
+  composeUnchecked(AffineMap map, ValueRange operands,
+                   const DenseMap<Value, Value> *substitution);
 
   isl_ctx *ctx;
   // Induction variable to set dimension.
@@ -1471,9 +1494,89 @@ LoopDomain::LoopDomain(isl_ctx *ctx, Operation *op) : ctx(ctx) {
   }
 }
 
+bool LoopDomain::valueHasValidSign(Value value,
+                                   const DenseMap<Value, Value> *substitution,
+                                   unsigned depth, bool strict) {
+  DenseSet<Value> visited;
+  if (!hasValidDivRemSign(value, substitution, visited, depth + 1))
+    return false;
+  AffineMap map =
+      AffineMap::get(0, 1, getAffineSymbolExpr(0, value.getContext()));
+  FailureOr<SmallVector<AffineExpr>> exprs =
+      composeUnchecked(map, value, substitution);
+  if (failed(exprs))
+    return false;
+  FailureOr<SmallVector<isl_aff *>> affs = getAffs(*exprs);
+  if (failed(affs))
+    return false;
+  bool ok = strict ? posOnDomain((*affs)[0]) : nonNegOnDomain((*affs)[0]);
+  isl_aff_free((*affs)[0]);
+  return ok;
+}
+
+bool LoopDomain::hasValidDivRemSign(Value value,
+                                    const DenseMap<Value, Value> *substitution,
+                                    DenseSet<Value> &visited, unsigned depth) {
+  if (depth > 16)
+    return false;
+  if (!visited.insert(value).second)
+    return true;
+  if (substitution && substitution->contains(value))
+    return hasValidDivRemSign(substitution->lookup(value), substitution,
+                              visited, depth + 1);
+  Operation *defOp = value.getDefiningOp();
+  if (!defOp)
+    return true;
+  if (isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp>(
+          defOp)) {
+    return valueHasValidSign(defOp->getOperand(0), substitution, depth,
+                             /*strict=*/false) &&
+           valueHasValidSign(defOp->getOperand(1), substitution, depth,
+                             /*strict=*/true);
+  }
+  if (isa<arith::ShRUIOp>(defOp)) {
+    APInt amt;
+    if (matchPattern(defOp->getOperand(1), m_ConstantInt(&amt)) && amt.ult(63))
+      return valueHasValidSign(defOp->getOperand(0), substitution, depth,
+                               /*strict=*/false);
+    return true;
+  }
+  if (isa<arith::ExtUIOp, arith::IndexCastUIOp>(defOp)) {
+    Value in = defOp->getOperand(0);
+    if (in.getType().isInteger(1))
+      return false;
+    return valueHasValidSign(in, substitution, depth, /*strict=*/false);
+  }
+  if (isa<arith::SelectOp>(defOp)) {
+    Value lhs, rhs;
+    if (matchLoweredDivSelect(value, lhs, rhs))
+      return hasValidDivRemSign(lhs, substitution, visited, depth + 1) &&
+             valueHasValidSign(rhs, substitution, depth, /*strict=*/true);
+    return true;
+  }
+  if (isa<arith::IndexCastOp, arith::ExtSIOp, arith::AddIOp, arith::SubIOp,
+          arith::MulIOp, arith::OrIOp, arith::ShLIOp, affine::AffineApplyOp>(
+          defOp)) {
+    for (Value operand : defOp->getOperands())
+      if (!hasValidDivRemSign(operand, substitution, visited, depth + 1))
+        return false;
+  }
+  return true;
+}
+
 FailureOr<SmallVector<AffineExpr>>
 LoopDomain::compose(AffineMap map, ValueRange operands,
                     const DenseMap<Value, Value> *substitution) {
+  DenseSet<Value> visited;
+  for (Value operand : operands)
+    if (!hasValidDivRemSign(operand, substitution, visited))
+      return failure();
+  return composeUnchecked(map, operands, substitution);
+}
+
+FailureOr<SmallVector<AffineExpr>>
+LoopDomain::composeUnchecked(AffineMap map, ValueRange operands,
+                             const DenseMap<Value, Value> *substitution) {
   MLIRContext *mlirCtx = map.getContext();
   SmallVector<Value> composedOperands(operands);
   // Without a rewriter the composition stops at an operand it would have to

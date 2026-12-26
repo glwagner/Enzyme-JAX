@@ -242,6 +242,10 @@ static bool isLoweredDivSelect(SelectOp sel) {
   return false;
 }
 
+bool mlir::matchLoweredDivSelect(Value v, Value &lhs, Value &rhs) {
+  return matchLoweredDiv(v, lhs, rhs) != LoweredDiv::None;
+}
+
 static AffineExpr applyLoweredDiv(LoweredDiv kind, AffineExpr lhs,
                                   AffineExpr rhs) {
   switch (kind) {
